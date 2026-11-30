@@ -280,10 +280,14 @@ export default function Editor() {
       if (e.key === 'Escape') { findApiRef.current.close(); return; }
       if (e.key === 'F3') { e.preventDefault(); findApiRef.current.go(e.shiftKey ? -1 : 1); }
     };
+    // Ctrl+Shift+M：全局快捷键在 App 里派发，模式转换逻辑（convertContent）在这里执行。
+    const onToggleMode = () => doSwitchMode(mode === 'rich' ? 'markdown' : 'rich');
     window.addEventListener('zhijian:editor-find', onFindEvt);
+    window.addEventListener('zhijian:toggle-mode', onToggleMode);
     window.addEventListener('keydown', onKey);
     return () => {
       window.removeEventListener('zhijian:editor-find', onFindEvt);
+      window.removeEventListener('zhijian:toggle-mode', onToggleMode);
       window.removeEventListener('keydown', onKey);
     };
     // eslint-disable-next-line react-hooks/exhaustive-deps
@@ -741,11 +745,16 @@ export default function Editor() {
     else insertMd('~~', '~~', '删除线');
   };
 
+  // 只在真的显示预览时才解析 Markdown（编辑态下 mode==='markdown' 也会白算一遍）。
   const previewHtml = useMemo(
-    () => (mode === 'markdown' ? mdToHtml(draft.content, note?.attachments || []) : ''),
-    [mode, draft.content, note?.attachments]
+    () => (mode === 'markdown' && previewMode !== 'edit' ? mdToHtml(draft.content, note?.attachments || []) : ''),
+    [mode, previewMode, draft.content, note?.attachments]
   );
-  const count = wordCount(plainOf({ ...note, ...draft } as Note));
+  // 字数统计同理：没打开显示时不必每次渲染全文字数。
+  const count = useMemo(
+    () => (ws.settings.showWordCount ? wordCount(plainOf({ ...note, ...draft } as Note)) : 0),
+    [draft, note?.mode, ws.settings.showWordCount]
+  );
 
   if (!note) {
     return (

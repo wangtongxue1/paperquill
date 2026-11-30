@@ -66,6 +66,9 @@ export function SearchDialog() {
           <button key={h.token} title={h.desc} onClick={() => setQ((v: string) => `${v.trim()} ${h.token}`.trim())}>{h.token}</button>
         ))}
       </div>
+      {parseQuery(q).unknown.length > 0 && (
+        <p className="syntax-warn">不认识的运算符：{parseQuery(q).unknown.join('、')}。支持的运算符见上方语法提示；这部分内容已从检索词里剔除。</p>
+      )}
 
       <div className="searchdlg__cols">
         <div className="searchdlg__side">
@@ -373,10 +376,11 @@ export function AttachmentPreviewDialog() {
     </div>
   );
 
-  // HTML 附件是用户原始文档，严格隔离（不给 same-origin）；
-  // 其余页面是本应用生成的，允许同源以便检查渲染结果与多工作表切换。
+  // 所有预览统一不给 same-origin：生成页里的脚本（工作表切换 / 幻灯片翻页）
+  // 只操作 iframe 内部 DOM，不需要访问父页面。这样即使某个生成路径漏了转义，
+  // 脚本也拿不到应用页面、localStorage 或本地存档。
   const docSandbox = isHtml ? 'allow-scripts allow-popups allow-forms'
-    : 'allow-scripts allow-same-origin allow-popups';
+    : 'allow-scripts allow-popups';
 
   const docView = doc.kind === 'loading'
     ? <div className="empty-inline"><FileText size={28} /><p>正在还原文档格式…</p></div>

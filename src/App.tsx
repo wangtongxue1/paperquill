@@ -10,7 +10,7 @@ import { createActions } from './actions';
 import { seedWorkspace } from './data';
 import { matchFilters, parseQuery, searchNotes } from './search';
 import { isLive, noteInNav } from './notes-filter';
-import { isDesktop, storage, wasLastLoadUpgraded, windowAction } from './storage';
+import { invoke, isDesktop, listenEvent, storage, wasLastLoadUpgraded, windowAction } from './storage';
 import { FULL_VIEW_KINDS } from './types';
 import type { NavSelection, Note, Workspace } from './types';
 import { wordCount, plainOf } from './utils';
@@ -22,6 +22,7 @@ import WorkspaceView from './components/WorkspaceView';
 import { IconBtn, ToastHost } from './components/Common';
 import type { ToastItem } from './components/Common';
 import BrandMark from './components/BrandMark';
+import ErrorBoundary from './ErrorBoundary';
 
 function isTypingTarget(t: EventTarget | null): boolean {
   const el = t as HTMLElement | null;
@@ -47,6 +48,11 @@ export default function App() {
   const [tick, setTick] = useState(0);
   const [reminderOpen, setReminderOpen] = useState(false);
   const [reminderPos, setReminderPos] = useState({ top: 56, left: 0 });
+  // 隐私笔记：解锁只存在内存里，重启 / 关窗后一律重新验证，绝不写进存档。
+  const [privacyUnlocked, setPrivacyUnlocked] = useState(false);
+  const privacyUnlockedRef = useRef(false);
+  const navRef = useRef<NavSelection>({ kind: 'home' });
+  const lastActivityRef = useRef(Date.now());
   const searchRef = useRef<HTMLInputElement>(null);
   const saveTimer = useRef<number | null>(null);
   const toastTimers = useRef<Map<number, number>>(new Map());
@@ -59,13 +65,13 @@ export default function App() {
     setToasts((list) => list.filter((x) => x.id !== id));
   }, []);
 
-  const showToast = useCallback((msg: string, kind: 'ok' | 'err' = 'ok') => {
+  const showToast = useCallback((msg: string, kind: 'ok' | 'err' = 'ok', action?: { label: string; run: () => void }) => {
     const id = Date.now() + Math.random();
-    setToasts((list) => [...list.slice(-2), { id, msg, kind }]);   // 最多同时 3 条
+    setToasts((list) => [...list.slice(-2), { id, msg, kind, action }]);   // 最多同时 3 条
     const timer = window.setTimeout(() => {
       toastTimers.current.delete(id);
       setToasts((list) => list.filter((x) => x.id !== id));
-    }, 2800);
+    }, kind === 'err' ? 8000 : 2800);  // 错误文本（如保存失败原因）给足阅读时间
     toastTimers.current.set(id, timer);
   }, []);
 
@@ -89,15 +95,31 @@ export default function App() {
     setReminderOpen(!reminderOpen);
   };
 
-  const scheduleSave = useCallback((next: Workspace) => {
+  /* ---------- 保存单飞队列 ----------
+     debounce 保存与 Ctrl+S（saveNow）可能并发：大存档 turndown 慢时，
+     旧快照的写入可能后完成，把新状态覆盖回旧状态（静默回退丢编辑）。
+     所有落盘串进同一条队列，并且总是读 wsRef 的最新快照，而不是闭包里的旧 next。 */
+  const saveQueueRef = useRef<Promise<void>>(Promise.resolve());
+  const enqueueSave = useCallback(() => {
     setSaveState('saving');
-    if (saveTimer.current) window.clearTimeout(saveTimer.current);
-    saveTimer.current = window.setTimeout(async () => {
-      saveTimer.current = null;
-      try { await storage.save(next); setSaveState('saved'); }
-      catch (e) { setSaveState('error'); showToast(`保存失败：${String(e)}`, 'err'); }
-    }, 350);
+    saveQueueRef.current = saveQueueRef.current
+      .then(async () => {
+        const snap = wsRef.current;
+        if (!snap) return;
+        try { await storage.save(snap); setSaveState('saved'); }
+        catch (e) { setSaveState('error'); showToast(`保存失败：${String(e)}`, 'err'); }
+      })
+      .catch(() => { /* 单次失败不许断掉整条队列 */ });
+    return saveQueueRef.current;
   }, [showToast]);
+
+  const scheduleSave = useCallback((_next: Workspace) => {
+    if (saveTimer.current) window.clearTimeout(saveTimer.current);
+    saveTimer.current = window.setTimeout(() => {
+      saveTimer.current = null;
+      void enqueueSave();
+    }, 350);
+  }, [enqueueSave]);
 
   /** 同步改 wsRef，再发布给 React：连续两次 mutate 不会丢前一次的改动。 */
   const mutate = useCallback((fn: (draft: Workspace) => void) => {
@@ -126,18 +148,77 @@ export default function App() {
 
   const saveNow = useCallback(async () => {
     if (saveTimer.current) { window.clearTimeout(saveTimer.current); saveTimer.current = null; }
-    if (wsRef.current) {
-      await storage.save(wsRef.current);
-      setSaveState('saved');
-    }
-  }, []);
+    // 排进同一条队列：等在途的写完成再写，保证顺序；总是取 wsRef 最新快照。
+    await enqueueSave();
+  }, [enqueueSave]);
 
   const openDialog = useCallback((kind: DialogKind, payload?: any) => setDialog({ kind, payload }), []);
   const closeDialog = useCallback(() => setDialog({ kind: null }), []);
 
+  /* ---------- 隐私笔记：会话解锁 / 自动上锁 ---------- */
+  const lockPrivacy = useCallback(() => {
+    setPrivacyUnlocked(false);
+    // 上锁时若正停在隐藏视图，退回全部笔记，避免正文继续留在屏幕上。
+    if (navRef.current.kind === 'hidden') { setNav({ kind: 'all' }); setActiveId(null); }
+  }, [setActiveId, setNav]);
+
+  /** 侧栏「隐藏笔记」先走这里：加了锁且未解锁就弹口令框，验证通过才放行。 */
+  const requestHiddenView = useCallback(() => {
+    const s = wsRef.current?.settings;
+    if (!s?.privacyLockEnabled || !s.privacyCredential || privacyUnlocked) {
+      setNav({ kind: 'hidden' }); setActiveId(null);
+      return;
+    }
+    openDialog('privacy', { mode: 'unlock', onSuccess: () => {
+      setPrivacyUnlocked(true);
+      setNav({ kind: 'hidden' }); setActiveId(null);
+    } });
+  }, [openDialog, privacyUnlocked, setActiveId, setNav]);
+
+  // navRef 供「空闲自动上锁」的定时器读取当前位置，不把 nav 塞进依赖导致定时器反复重建。
+  useEffect(() => { navRef.current = nav; }, [nav]);
+  useEffect(() => { privacyUnlockedRef.current = privacyUnlocked; }, [privacyUnlocked]);
+
+  // 给 actions 的只读 getter：必须走 ref，否则 actions 的 useMemo 会拿到旧的 nav / 解锁态。
+  const getNav = useCallback(() => navRef.current, []);
+  const getPrivacyLabel = useCallback(() => {
+    const s = wsRef.current?.settings;
+    return s?.privacyLockEnabled && s?.privacyCredential && !privacyUnlockedRef.current
+      ? '隐私笔记' : '隐藏笔记';
+  }, []);
+
+  // 离开隐藏视图立即上锁：受设置项 privacyAutoLock 控制（默认开）。
+  // 关闭该开关后只依赖空闲超时上锁——设置必须说了算，否则就是「设置说谎」。
+  useEffect(() => {
+    if (nav.kind !== 'hidden' && (wsRef.current?.settings.privacyAutoLock ?? true)) {
+      setPrivacyUnlocked(false);
+    }
+  }, [nav.kind]);
+
+  // 空闲超时上锁：只在已解锁且设置了分钟数时挂计时器。
+  const privacyLockEnabled = ws?.settings.privacyLockEnabled ?? false;
+  const privacyIdleMinutes = ws?.settings.privacyIdleMinutes ?? 0;
+  useEffect(() => {
+    if (!privacyUnlocked || !privacyLockEnabled || privacyIdleMinutes <= 0) return;
+    const mark = () => { lastActivityRef.current = Date.now(); };
+    const events: (keyof WindowEventMap)[] = ['mousemove', 'keydown', 'mousedown', 'scroll', 'touchstart'];
+    events.forEach((e) => window.addEventListener(e, mark, { passive: true }));
+    const timer = window.setInterval(() => {
+      if (Date.now() - lastActivityRef.current >= privacyIdleMinutes * 60_000) {
+        lastActivityRef.current = Date.now();
+        lockPrivacy();
+        showToast('隐私笔记已自动上锁');
+      }
+    }, 15_000);
+    return () => {
+      window.clearInterval(timer);
+      events.forEach((e) => window.removeEventListener(e, mark));
+    };
+  }, [privacyUnlocked, privacyLockEnabled, privacyIdleMinutes, lockPrivacy, showToast]);
+
   const actions = useMemo(() => createActions({
-    mutate, toast: showToast, setActiveId, setNav, setSelectedIds, saveNow,
-  }), [mutate, showToast, setActiveId, setNav, setSelectedIds, saveNow]);
+    mutate, toast: showToast, setActiveId, setNav, setSelectedIds, saveNow, getNav, getPrivacyLabel,
+  }), [mutate, showToast, setActiveId, setNav, setSelectedIds, saveNow, getNav, getPrivacyLabel]);
 
   /* ---------- 拖动分隔条调整侧栏 / 列表宽度 ---------- */
   const dragRef = useRef<{ kind: 'sidebar' | 'list'; startX: number; startW: number } | null>(null);
@@ -232,6 +313,28 @@ export default function App() {
     return () => window.removeEventListener('beforeunload', onUnload);
   }, []);
 
+  /* ---------- 托盘退出握手：先同步落盘，再通知 Rust 可以退出 ----------
+     不能只靠 beforeunload：Tauri 的异步 IPC 在页面销毁时未必来得及完成。 */
+  useEffect(() => {
+    let unlisten: (() => void) | null = null;
+    let disposed = false;
+    void listenEvent<void>('zhijian-request-save', () => {
+      void (async () => {
+        try {
+          await saveNow();
+        } catch {
+          // 保存失败也必须回执，否则只能等 Rust 侧两秒兜底。
+        } finally {
+          try { await invoke<void>('save_ack'); } catch { /* 浏览器预览模式忽略 */ }
+        }
+      })();
+    }).then((fn) => {
+      if (disposed) fn();
+      else unlisten = fn;
+    });
+    return () => { disposed = true; unlisten?.(); };
+  }, [saveNow]);
+
   /* ---------- 主题 ---------- */
   useEffect(() => {
     if (!ws) return;
@@ -284,10 +387,17 @@ export default function App() {
   }, [ws, nav, query]);
 
   const fullView = (FULL_VIEW_KINDS as readonly string[]).includes(nav.kind);
-  const taskCount = ws ? ws.notes.filter(isLive).reduce((s, n) =>
-    s + (n.content.match(n.mode === 'rich'
-      ? /<input\b[^>]*type=["']?checkbox/gi : /^\s*[-*+]\s+\[[ xX]\]/gm) || []).length, 0) : 0;
-  const fileCount = ws ? ws.notes.filter(isLive).reduce((s, n) => s + (n.attachments?.length || 0), 0) : 0;
+  // 状态栏计数：过去每次 App 渲染（搜索键入、saveState 翻转、30s tick、toast）都全语料正则扫描，
+  // 收敛到 [ws] 后只有数据真变了才算。
+  const { taskCount, fileCount } = useMemo(() => {
+    if (!ws) return { taskCount: 0, fileCount: 0 };
+    return {
+      taskCount: ws.notes.filter(isLive).reduce((s, n) =>
+        s + (n.content.match(n.mode === 'rich'
+          ? /<input\b[^>]*type=["']?checkbox/gi : /^\s*[-*+]\s+\[[ xX]\]/gm) || []).length, 0),
+      fileCount: ws.notes.filter(isLive).reduce((s, n) => s + (n.attachments?.length || 0), 0),
+    };
+  }, [ws]);
 
   /* ---------- 提醒轮询（每 30 秒） ---------- */
   const dueReminders = useMemo(() => {
@@ -321,9 +431,23 @@ export default function App() {
         else if (selectedIds.length) setSelectedIds([]);
         return;
       }
+      // 弹窗打开时屏蔽其余全局快捷键：否则在确认删除框上按 Ctrl+N 会新建笔记。
+      if (dialog.kind) return;
       if (!mod) return;
+      // 顺序要求：带 Shift 的分支必须排在同键位普通分支之前——
+      // k 已 toLowerCase，Ctrl+Shift+S 的 k 也是 's'，旧版先命中普通分支导致保存搜索成死代码。
       if (k === 'n') { e.preventDefault(); actions.createNote(); }
+      else if (k === 's' && e.shiftKey) { e.preventDefault(); openDialog('saveSearch'); }
       else if (k === 's') { e.preventDefault(); void saveNow().then(() => showToast('已保存到本机')); }
+      else if (k === 'm' && e.shiftKey) {
+        e.preventDefault();
+        // 模式切换的转换逻辑在 Editor 里（需要当前 mode），用事件通知它。
+        if (activeId) window.dispatchEvent(new CustomEvent('zhijian:toggle-mode'));
+      }
+      else if (k === 'l' && e.shiftKey) {
+        e.preventDefault();
+        if (privacyUnlocked) { lockPrivacy(); showToast('隐私笔记已锁定'); }
+      }
       else if (k === 'f') {
         e.preventDefault();
         // Ctrl+Shift+F 始终是「搜所有笔记」；单独 Ctrl+F 在编辑笔记时交给
@@ -338,24 +462,28 @@ export default function App() {
         if (window.dispatchEvent(ev)) openDialog('findReplace');
       }
       else if (k === 'g') { e.preventDefault(); setNav({ kind: 'home' }); }
-      else if (e.shiftKey && k === 's') { e.preventDefault(); openDialog('saveSearch'); }
       else if (k >= '1' && k <= '5' && !isTypingTarget(e.target)) {
         e.preventDefault();
         setNav({ kind: FULL_VIEW_KINDS[Number(k) - 1] } as NavSelection);
       }
-      else if (e.shiftKey && k === 't') { e.preventDefault(); openDialog('templates'); }
-      else if (e.shiftKey && k === 'c') { e.preventDefault(); openDialog('clip'); }
-      else if (e.shiftKey && k === 'e') { e.preventDefault(); openDialog('io'); }
+      else if (k === 't' && e.shiftKey) { e.preventDefault(); openDialog('templates'); }
+      else if (k === 'c' && e.shiftKey) { e.preventDefault(); openDialog('clip'); }
+      else if (k === 'e' && e.shiftKey) { e.preventDefault(); openDialog('io'); }
       else if (k === 'a' && !isTypingTarget(e.target)) { e.preventDefault(); setSelectedIds(visibleNotes.map((n) => n.id)); }
     };
     window.addEventListener('keydown', onKey);
     return () => window.removeEventListener('keydown', onKey);
-  }, [actions, closeDialog, dialog.kind, openDialog, reminderOpen, saveNow, selectedIds.length, setNav, showToast, visibleNotes]);
+  }, [actions, activeId, closeDialog, dialog.kind, lockPrivacy, openDialog, privacyUnlocked, reminderOpen, saveNow, selectedIds.length, setNav, showToast, visibleNotes]);
 
   /* ---------- 窗口按钮 ---------- */
   const winAction = async (action: 'min' | 'max' | 'close') => {
     if (!isDesktop()) return;
-    try { await windowAction(action); } catch { /* 浏览器预览模式 */ }
+    try {
+      // 自绘标题栏的关闭按钮：先落盘再发关闭请求。
+      // 即使关闭行为是「最小化到托盘」，多写一次盘也无害。
+      if (action === 'close') await saveNow();
+      await windowAction(action);
+    } catch { /* 浏览器预览模式 */ }
   };
 
   const totalWords = useMemo(
@@ -389,6 +517,7 @@ export default function App() {
     ws, nav, setNav, query, setQuery, activeId, setActiveId, selectedIds, setSelectedIds,
     actions, toast: showToast, dialog, openDialog, closeDialog, dataDir, saveState,
     visibleNotes, dueReminders, desktop: isDesktop(),
+    privacyUnlocked, unlockPrivacy: () => setPrivacyUnlocked(true), lockPrivacy, requestHiddenView,
   };
 
   return (
@@ -408,7 +537,16 @@ export default function App() {
           <div className="titlebar__search">
             <Search size={16} />
             <input ref={searchRef} value={query} onChange={(e) => setQuery(e.target.value)}
+              onKeyDown={(e) => {
+                // 全屏视图（首页/任务/文件/日历/模板）没有结果列表：回车落到「全部笔记」，
+                // 否则用户输入关键词后看不到任何反馈，会以为搜索坏了。
+                if (e.key === 'Enter' && query.trim() && fullView) { e.preventDefault(); setNav({ kind: 'all' }); }
+              }}
               placeholder="搜索标题、正文、标签…  支持 tag: has: 语法 · Ctrl+F" />
+            {fullView && query.trim() && (
+              <button className="titlebar__searchjump" title="在全部笔记中查看结果 (Enter)"
+                onClick={() => setNav({ kind: 'all' })}>查看结果</button>
+            )}
             {query && <button onClick={() => setQuery('')} title="清空搜索"><X size={14} /></button>}
           </div>
           <IconBtn title="高级搜索 / 搜索语法 (Ctrl+F)" onClick={() => openDialog('search')}><ListFilter size={16} /></IconBtn>
@@ -468,17 +606,17 @@ export default function App() {
             <div className="sidebar-rail" />
           ) : (
             <>
-              <Sidebar />
+              <ErrorBoundary label="侧栏"><Sidebar /></ErrorBoundary>
               <div className="splitter" title="拖动调整侧栏宽度" onMouseDown={(e) => startDrag('sidebar', e)} />
             </>
           )}
           {fullView ? (
-            <WorkspaceView />
+            <ErrorBoundary label="工作区视图"><WorkspaceView /></ErrorBoundary>
           ) : (
             <>
-              <NoteList />
+              <ErrorBoundary label="笔记列表" onReset={() => setNav({ kind: 'all' })}><NoteList /></ErrorBoundary>
               <div className="splitter" title="拖动调整列表宽度" onMouseDown={(e) => startDrag('list', e)} />
-              <Editor />
+              <ErrorBoundary label="编辑器"><Editor /></ErrorBoundary>
             </>
           )}
         </div>
@@ -496,7 +634,7 @@ export default function App() {
           <span className="statusbar__dir" title={dataDir}><Braces size={12} /> {dataDir || '浏览器本地存储'}</span>
         </footer>
 
-        <DialogHost />
+        <ErrorBoundary label="弹窗"><DialogHost /></ErrorBoundary>
         <ToastHost items={toasts} onClose={dismissToast} />
       </div>
     </AppContext.Provider>

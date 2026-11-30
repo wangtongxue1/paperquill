@@ -1,5 +1,9 @@
 import type { ReactNode } from 'react';
+import { useEffect, useId, useRef } from 'react';
 import { CheckCircle2, AlertTriangle, X } from 'lucide-react';
+
+const FOCUSABLE =
+  'a[href], button:not([disabled]), input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])';
 
 export function Modal({
   title, subtitle, icon, onClose, children, footer, width = 560,
@@ -12,14 +16,71 @@ export function Modal({
   footer?: ReactNode;
   width?: number;
 }) {
+  const modalRef = useRef<HTMLDivElement>(null);
+  const downOnBackdrop = useRef(false);
+  const prevFocus = useRef<HTMLElement | null>(null);
+  const titleId = useId();
+
+  // 焦点陷阱：打开时把焦点移进弹窗，关闭时还原到触发元素。
+  // 没有它，Tab 会逃逸到背景列表，读屏上下文也丢失。
+  useEffect(() => {
+    prevFocus.current = document.activeElement as HTMLElement | null;
+    const el = modalRef.current;
+    if (el) {
+      const first = el.querySelector<HTMLElement>(FOCUSABLE);
+      (first ?? el).focus();
+    }
+    return () => { prevFocus.current?.focus?.(); };
+  }, []);
+
+  const onKeyDown = (e: React.KeyboardEvent) => {
+    if (e.key !== 'Tab') return;
+    const el = modalRef.current;
+    if (!el) return;
+    const nodes = Array.from(el.querySelectorAll<HTMLElement>(FOCUSABLE));
+    if (!nodes.length) return;
+    const first = nodes[0];
+    const last = nodes[nodes.length - 1];
+    const active = document.activeElement as HTMLElement | null;
+    if (e.shiftKey) {
+      if (active === first || !el.contains(active)) { e.preventDefault(); last.focus(); }
+    } else if (active === last || !el.contains(active)) { e.preventDefault(); first.focus(); }
+  };
+
+  // 关闭判定分两步：mousedown 必须落在遮罩上（在弹窗内拖选、松手在遮罩上不算），
+  // 且表单里没有已输入内容（防止误丢输入）。Esc 与右上角关闭始终可用。
+  const onBackdropMouseDown = (e: React.MouseEvent) => {
+    downOnBackdrop.current = e.target === e.currentTarget;
+  };
+  const onBackdropClick = (e: React.MouseEvent) => {
+    if (!downOnBackdrop.current || e.target !== e.currentTarget) return;
+    downOnBackdrop.current = false;
+    const el = modalRef.current;
+    if (el) {
+      const dirty = Array.from(el.querySelectorAll<HTMLInputElement | HTMLTextAreaElement>('input, textarea'))
+        .some((n) => n.value.length > 0);
+      if (dirty) return;
+    }
+    onClose();
+  };
+
   return (
-    <div className="modal-backdrop" onMouseDown={(e) => { if (e.target === e.currentTarget) onClose(); }}>
-      <div className="modal" style={{ width }} role="dialog" aria-modal="true">
+    <div className="modal-backdrop" onMouseDown={onBackdropMouseDown} onClick={onBackdropClick}>
+      <div
+        className="modal"
+        ref={modalRef}
+        style={{ width }}
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby={titleId}
+        tabIndex={-1}
+        onKeyDown={onKeyDown}
+      >
         <header className="modal__head">
           <div className="modal__heading">
             {icon && <span className="modal__icon">{icon}</span>}
             <div>
-              <h2>{title}</h2>
+              <h2 id={titleId}>{title}</h2>
               {subtitle && <p>{subtitle}</p>}
             </div>
           </div>
@@ -137,7 +198,13 @@ export function Empty({ icon, title, desc, action }: { icon: ReactNode; title: s
   );
 }
 
-export interface ToastItem { id: number; msg: string; kind: 'ok' | 'err' }
+export interface ToastItem {
+  id: number;
+  msg: string;
+  kind: 'ok' | 'err';
+  /** 可选的一次性操作，如「撤销」。 */
+  action?: { label: string; run: () => void };
+}
 
 /** 全局通知中心：固定在窗口上部中间，多条竖向堆叠。
  *  容器 pointer-events:none，只有通知条本身接收点击，不挡住下面的工具栏 / 弹窗。 */
@@ -149,6 +216,11 @@ export function ToastHost({ items, onClose }: { items: ToastItem[]; onClose: (id
         <div key={it.id} className={`toast toast--${it.kind}`} role="status">
           {it.kind === 'ok' ? <CheckCircle2 size={16} /> : <AlertTriangle size={16} />}
           <span>{it.msg}</span>
+          {it.action && (
+            <button className="toast__action" onClick={() => { it.action!.run(); onClose(it.id); }}>
+              {it.action.label}
+            </button>
+          )}
           <button className="toast__close" title="关闭这条通知" onClick={() => onClose(it.id)}>
             <X size={13} />
           </button>

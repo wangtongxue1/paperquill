@@ -118,18 +118,19 @@ export type FileKind =
 
 /** 前景 / 背景：用固定色值，CSS 伪元素与 React 内联样式都能直接吃。 */
 export const FILE_KIND_COLORS: Record<FileKind, [string, string]> = {
-  html: ['#a63d18', '#ffeadf'],
-  pdf: ['#b3312c', '#fde9e7'],
-  word: ['#1f56b0', '#e6efff'],
-  excel: ['#12764a', '#e0f4e9'],
-  ppt: ['#bb4a10', '#ffeadd'],
-  image: ['#6b43b5', '#f0e9ff'],
-  video: ['#0d7486', '#ddf3f6'],
-  audio: ['#9b3f7f', '#fbe8f4'],
-  text: ['#4b5563', '#edf1f5'],
-  code: ['#37507a', '#e6edfa'],
-  archive: ['#826317', '#fbf0d3'],
-  file: ['#4b5563', '#edf1f5'],
+  // 输出 CSS 变量名而非裸色：暗色主题下由 styles.css 的 --att-* 令牌给深底版。
+  html: ['var(--att-html-fg)', 'var(--att-html-bg)'],
+  pdf: ['var(--att-pdf-fg)', 'var(--att-pdf-bg)'],
+  word: ['var(--att-word-fg)', 'var(--att-word-bg)'],
+  excel: ['var(--att-excel-fg)', 'var(--att-excel-bg)'],
+  ppt: ['var(--att-ppt-fg)', 'var(--att-ppt-bg)'],
+  image: ['var(--att-image-fg)', 'var(--att-image-bg)'],
+  video: ['var(--att-video-fg)', 'var(--att-video-bg)'],
+  audio: ['var(--att-audio-fg)', 'var(--att-audio-bg)'],
+  text: ['var(--att-text-fg)', 'var(--att-text-bg)'],
+  code: ['var(--att-code-fg)', 'var(--att-code-bg)'],
+  archive: ['var(--att-archive-fg)', 'var(--att-archive-bg)'],
+  file: ['var(--att-text-fg)', 'var(--att-text-bg)'],
 };
 
 const EXT_KIND: Record<string, FileKind> = {

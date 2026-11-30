@@ -1,4 +1,4 @@
-import { useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowUpDown, Bell, CheckSquare, FileDown, FileText, LayoutGrid, LayoutList,
   MoreHorizontal, Paperclip, Pin, Plus, SearchX, Star, Tag, Trash2, RotateCcw,
@@ -7,7 +7,7 @@ import {
 import { useApp } from '../context';
 import type { Note, NavSelection, SortKey } from '../types';
 import { excerpt, plainOf, relativeTime } from '../utils';
-import { highlight } from '../search';
+import { highlight, parseQuery } from '../search';
 import { thumbnailOf } from '../tasks';
 import { Btn, Empty, IconBtn, Menu, type MenuItem } from './Common';
 
@@ -35,13 +35,23 @@ const SORT_LABEL: Record<SortKey, string> = {
   updated: '最近修改', created: '最近创建', title: '标题 A–Z', reminder: '提醒时间',
 };
 
+/** 大列表递增窗口：首屏最多 200 行，避免 1000+ 篇时一次性建出上千 DOM 节点。 */
+const LIST_PAGE = 200;
+
 export default function NoteList() {
   const {
-    ws, nav, setNav, query, setQuery, activeId, setActiveId, selectedIds, setSelectedIds,
-    visibleNotes, actions, openDialog, toast,
+    ws, nav, query, setQuery, activeId, setActiveId, selectedIds, setSelectedIds,
+    visibleNotes, actions, openDialog, toast, privacyUnlocked, lockPrivacy,
   } = useApp();
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const anchor = useRef<number | null>(null);
+  const [shown, setShown] = useState(LIST_PAGE);
+
+  // 换视图 / 换笔记本 / 改查询时回到第一页，否则停在半截会让人以为后面的笔记丢了。
+  const navKey = `${nav.kind}:${'id' in nav ? nav.id : ''}:${'name' in nav ? nav.name : ''}`;
+  useEffect(() => { setShown(LIST_PAGE); }, [navKey, query, ws.settings.view]);
+  const shownNotes = visibleNotes.slice(0, shown);
+  const selectedSet = useMemo(() => new Set(selectedIds), [selectedIds]);
 
   const notebookName = nav.kind === 'notebook' ? ws.notebooks.find((n) => n.id === nav.id)?.name : undefined;
   const savedName = nav.kind === 'savedSearch' ? ws.savedSearches.find((s) => s.id === nav.id)?.name : undefined;
@@ -63,6 +73,22 @@ export default function NoteList() {
     anchor.current = index;
     setSelectedIds([]);
     setActiveId(note.id);
+  };
+
+  // 键盘可达：Enter 打开，Space 切换选中（等价 Ctrl+点击）。行是 role=button，原生不触发键盘行为。
+  const onRowKeyDown = (e: React.KeyboardEvent, note: Note, index: number) => {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      anchor.current = index;
+      setSelectedIds([]);
+      setActiveId(note.id);
+    } else if (e.key === ' ') {
+      e.preventDefault();
+      anchor.current = index;
+      setSelectedIds(selectedIds.includes(note.id)
+        ? selectedIds.filter((i) => i !== note.id)
+        : [...selectedIds, note.id]);
+    }
   };
 
   const rowMenu = (e: React.MouseEvent, note: Note) => {
@@ -160,6 +186,11 @@ export default function NoteList() {
           <button onClick={() => setQuery('')}><X size={13} /> 清空</button>
         </div>
       )}
+      {parseQuery(query).unknown.length > 0 && (
+        <div className="list__querybar list__querybar--warn">
+          不认识的运算符：{parseQuery(query).unknown.join('、')}（已忽略）
+        </div>
+      )}
 
       {trashView && visibleNotes.length > 0 && (
         <div className="list__notice">
@@ -174,6 +205,7 @@ export default function NoteList() {
       {hiddenView && visibleNotes.length > 0 && (
         <div className="list__notice list__notice--hidden">
           <EyeOff size={14} /> 这些笔记不会出现在「全部笔记」和搜索结果里（只隐藏、未加密）
+          {privacyUnlocked && <button onClick={lockPrivacy}>立即锁定 (Ctrl+Shift+L)</button>}
           <button onClick={() => openDialog('confirm', {
             title: '全部取消隐藏？', message: `${visibleNotes.length} 篇笔记会重新回到「全部笔记」。`,
             confirmLabel: '全部取消隐藏', onConfirm: () => actions.setHidden(visibleNotes.map((n) => n.id), false),
@@ -226,10 +258,13 @@ export default function NoteList() {
           />
         ) : ws.settings.view === 'card' ? (
           <div className="card-grid">
-            {visibleNotes.map((note, i) => (
+            {shownNotes.map((note, i) => (
               <article key={note.id}
-                className={`note-card ${activeId === note.id ? 'is-active' : ''} ${selectedIds.includes(note.id) ? 'is-selected' : ''}`}
+                className={`note-card ${activeId === note.id ? 'is-active' : ''} ${selectedSet.has(note.id) ? 'is-selected' : ''}`}
+                role="button" tabIndex={0}
+                aria-pressed={selectedSet.has(note.id)}
                 onClick={(e) => onRowClick(e, note, i)} onContextMenu={(e) => rowMenu(e, note)}
+                onKeyDown={(e) => onRowKeyDown(e, note, i)}
                 style={{ '--card-accent': nbById.get(note.notebookId || '')?.color || '#2F8F68' } as React.CSSProperties}>
                 <div className="note-card__bar" />
                 <div className="note-card__top">
@@ -247,10 +282,13 @@ export default function NoteList() {
         ) : (
           visibleNotes.map((note, i) => (
             <article key={note.id}
-              className={`note-row ${activeId === note.id ? 'is-active' : ''} ${selectedIds.includes(note.id) ? 'is-selected' : ''}`}
-              onClick={(e) => onRowClick(e, note, i)} onContextMenu={(e) => rowMenu(e, note)}>
+              className={`note-row ${activeId === note.id ? 'is-active' : ''} ${selectedSet.has(note.id) ? 'is-selected' : ''}`}
+              role="button" tabIndex={0}
+              aria-pressed={selectedSet.has(note.id)}
+              onClick={(e) => onRowClick(e, note, i)} onContextMenu={(e) => rowMenu(e, note)}
+              onKeyDown={(e) => onRowKeyDown(e, note, i)}>
               <div className="note-row__check">
-                {selectedIds.includes(note.id) && <CheckSquare size={15} />}
+                {selectedSet.has(note.id) && <CheckSquare size={15} />}
               </div>
               {/* 正文插图不是笔记封面/LOGO：默认不把它提升成列表缩略图，需在设置里显式打开。 */}
               {ws.settings.showThumbnails && ws.settings.contentThumbnails && thumbnailOf(note) && (
@@ -292,6 +330,15 @@ export default function NoteList() {
           ))
         )}
       </div>
+
+      {visibleNotes.length > shown && (
+        <div className="list__more">
+          <button onClick={() => setShown((n) => n + LIST_PAGE)}>
+            显示更多（还有 {visibleNotes.length - shown} 篇）
+          </button>
+          <button onClick={() => setShown(visibleNotes.length)}>全部显示</button>
+        </div>
+      )}
 
       {menu && <Menu x={menu.x} y={menu.y} items={menu.items} onClose={() => setMenu(null)} />}
     </section>

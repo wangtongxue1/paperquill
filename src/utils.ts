@@ -17,10 +17,23 @@ export function escapeHtml(s: string): string {
     .replace(/'/g, '&#39;');
 }
 
-/** 把 HTML/Markdown 都压成可搜索、可做摘要的纯文本。 */
+/**
+ * 把 HTML/Markdown 都压成可搜索、可做摘要的纯文本。
+ *
+ * 富文本解析走 DOM（createElement + innerHTML），每调一次就 parse 一遍 HTML。
+ * 搜索每个字符、列表每一行都会调用——1000 篇笔记时会卡顿。
+ * 用 WeakMap 按笔记对象缓存：mutate 只重建变更的笔记，老对象引用稳定、改动自动失效，
+ * 且 GC 会顺带回收旧条目，不需要 LRU 和字符串哈希（也避免拿整篇 HTML 当 Map key）。
+ */
+const plainCache = new WeakMap<object, string>();
+
 export function plainOf(note: Pick<Note, 'content' | 'mode' | 'title' | 'tags'>): string {
+  const hit = plainCache.get(note);
+  if (hit !== undefined) return hit;
   const raw = note.mode === 'rich' ? htmlToText(note.content) : mdToText(note.content);
-  return raw.replace(/\s+/g, ' ').trim();
+  const out = raw.replace(/\s+/g, ' ').trim();
+  plainCache.set(note, out);
+  return out;
 }
 
 export function htmlToText(html: string): string {

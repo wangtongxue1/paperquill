@@ -2,7 +2,16 @@ import type { Note, Notebook, NotebookGroup, Settings, Template, Workspace } fro
 import { DEFAULT_SIDEBAR_SECTIONS, WORKSPACE_VERSION } from './types';
 import { builtinTemplates, defaultSettings, seedWorkspace } from './data';
 import { htmlToMd, resolveAttachmentRefs } from './convert';
+import { normalizeCredential } from './privacy';
 import { downloadBlob } from './utils';
+
+/** .md 镜像的增量缓存：key=笔记 id，命中条件为内容 / 模式 / 附件引用都未变。 */
+const MIRROR_CACHE = new Map<string, {
+  content: string;
+  mode: string;
+  atts: Note['attachments'];
+  md: string;
+}>();
 
 /* ---------------- 存档迁移：格式是公共契约，见 docs/data-format.md ---------------- */
 
@@ -98,6 +107,13 @@ export function migrate(raw: unknown): Workspace {
   // v3 -> v4 只在笔记上补 hidden=false（见 normalizeNote），正文与其它字段一律不动。
   // v4 -> v5 把仍是旧品牌文案（墨记）的内置示例笔记刷新成新文案，用户自己写的笔记不动。
   if (version < 5) refreshSeedNotes(ws);
+  // v5 -> v6 隐私锁：defaultSettings 已补齐四个字段；这里额外把凭据规整成安全形状，
+  // 手工改坏 workspace.json 时也只当「没有凭据」，绝不让坏对象流进校验逻辑导致崩溃。
+  const s = ws.settings;
+  s.privacyLockEnabled = Boolean(s.privacyLockEnabled) && !!normalizeCredential(s.privacyCredential);
+  s.privacyCredential = normalizeCredential(s.privacyCredential);
+  s.privacyAutoLock = s.privacyAutoLock !== false;
+  s.privacyIdleMinutes = Math.max(0, Math.min(240, Number(s.privacyIdleMinutes) || 0));
   // 以后若有破坏性变更，在这里按 version 逐级升级。
   void version;
   return ws;
@@ -139,6 +155,34 @@ export function invoke<T>(cmd: string, args?: Record<string, unknown>): Promise<
   return internals.invoke<T>(cmd, args ?? {});
 }
 
+/**
+ * 监听 Rust 发来的事件。不 import @tauri-apps/api，保持离线单文件（IIFE）可用。
+ * 浏览器预览模式没有 Tauri internals，返回一个空 unlisten，调用方无需分支。
+ */
+export async function listenEvent<T>(
+  event: string,
+  handler: (payload: T) => void,
+): Promise<() => void> {
+  const internals = (window as unknown as {
+    __TAURI_INTERNALS__?: {
+      invoke?: <R>(cmd: string, args?: Record<string, unknown>) => Promise<R>;
+      transformCallback?: (fn: (payload: T) => void, once?: boolean) => number;
+    };
+  }).__TAURI_INTERNALS__;
+  const ipc = internals?.invoke;
+  const transform = internals?.transformCallback;
+  if (!ipc || !transform) return () => {};
+  const handlerId = transform(handler, false);
+  const eventId = await ipc<number>('plugin:event|listen', {
+    event,
+    target: { kind: 'Any' },
+    handler: handlerId,
+  });
+  return () => {
+    void ipc<void>('plugin:event|unlisten', { event, eventId });
+  };
+}
+
 export function windowAction(action: 'min' | 'max' | 'close'): Promise<void> {
   return invoke<void>('window_action', { action });
 }
@@ -151,7 +195,7 @@ export function setCloseBehavior(mode: 'hide' | 'exit'): Promise<void> {
 /** 内部存储键**刻意保留旧名**：改名只换品牌，不能让浏览器模式里已有的笔记消失。
  *  这两个字符串属于数据契约，不是品牌文案，见 docs/data-format.md。 */
 const LOCAL_KEY = 'inknote.workspace';
-const useLocalOnly = () =>
+const isLocalOnly = () =>
   typeof location !== 'undefined' && location.protocol === 'file:';
 
 /** file:// 下部分 Chromium 版本的 indexedDB.open 既不 success 也不 error，
@@ -227,7 +271,7 @@ export const storage = {
       if (!raw) return null;
       return parseWorkspace(JSON.parse(raw));
     }
-    if (useLocalOnly()) {
+    if (isLocalOnly()) {
       const raw = localLoad();
       return raw ? parseWorkspace(raw) : null;
     }
@@ -246,22 +290,36 @@ export const storage = {
     if (isDesktop()) {
       // 路线 A：富文本是默认视图，但仍要有纯文本 .md 镜像。
       // HTML→Markdown 在前端用 turndown 生成，随存档一起传；Rust 会剔除这个临时字段再写盘。
+      // 打字期每 350ms 都会 save：整库重跑 turndown 是 O(全库)，
+      // 用按笔记 id 的增量缓存把未改动笔记的转换结果直接复用，开销降到 O(改动篇数)。
       const mirrors: Record<string, string> = {};
+      const liveIds = new Set<string>();
       for (const n of next.notes) {
         if (n.trashed) continue;
+        liveIds.add(n.id);
         const atts = n.attachments || [];
+        const cached = MIRROR_CACHE.get(n.id);
+        if (cached && cached.content === n.content && cached.mode === n.mode && cached.atts === atts) {
+          mirrors[n.id] = cached.md;
+          continue;
+        }
+        let md: string;
         try {
-          mirrors[n.id] = n.mode === 'rich'
+          md = n.mode === 'rich'
             ? resolveAttachmentRefs(htmlToMd(n.content, atts), atts)
             : resolveAttachmentRefs(n.content, atts);
         } catch {
-          mirrors[n.id] = n.content;
+          md = n.content;
         }
+        mirrors[n.id] = md;
+        MIRROR_CACHE.set(n.id, { content: n.content, mode: n.mode, atts, md });
       }
+      // 删掉的笔记不必留着缓存
+      for (const id of MIRROR_CACHE.keys()) if (!liveIds.has(id)) MIRROR_CACHE.delete(id);
       await invoke<void>('save_workspace', {
         json: JSON.stringify({ ...next, __markdownMirrors: mirrors }),
       });
-    } else if (useLocalOnly()) {
+    } else if (isLocalOnly()) {
       try { localStorage.setItem(LOCAL_KEY, JSON.stringify(next)); } catch { /* 隐私模式 */ }
     } else {
       try { await idbSet('workspace', next); }
@@ -271,7 +329,7 @@ export const storage = {
 
   async dataDir(): Promise<string> {
     if (!isDesktop()) {
-      return useLocalOnly() ? '浏览器本地存储（单文件版 / localStorage）' : '浏览器本地存储（IndexedDB）';
+      return isLocalOnly() ? '浏览器本地存储（单文件版 / localStorage）' : '浏览器本地存储（IndexedDB）';
     }
     try { return await invoke<string>('data_dir'); } catch { return ''; }
   },

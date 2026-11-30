@@ -25,7 +25,8 @@ export type DialogKind =
   | 'saveSearch'
   | 'preview'
   | 'board'
-  | 'import';
+  | 'import'
+  | 'privacy';
 
 export interface DialogState {
   kind: DialogKind;
@@ -44,7 +45,7 @@ export interface AppContextValue {
   selectedIds: string[];
   setSelectedIds: (ids: string[]) => void;
   actions: Actions;
-  toast: (msg: string, kind?: 'ok' | 'err') => void;
+  toast: (msg: string, kind?: 'ok' | 'err', action?: { label: string; run: () => void }) => void;
   dialog: DialogState;
   openDialog: (kind: DialogKind, payload?: any) => void;
   closeDialog: () => void;
@@ -54,6 +55,14 @@ export interface AppContextValue {
   visibleNotes: Note[];
   dueReminders: Note[];
   desktop: boolean;
+  /** 隐私笔记本次会话是否已解锁（不写盘，重启即重新上锁）。 */
+  privacyUnlocked: boolean;
+  /** 校验口令成功；仅翻转会话状态，不落盘。 */
+  unlockPrivacy: () => void;
+  /** 立即上锁；离开隐藏视图 / 空闲超时 / 手动锁定时调用。 */
+  lockPrivacy: () => void;
+  /** 侧栏「隐藏笔记」统一入口：按需弹口令框，验证通过才进入。 */
+  requestHiddenView: () => void;
 }
 
 export const AppContext = createContext<AppContextValue | null>(null);

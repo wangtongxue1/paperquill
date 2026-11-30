@@ -41,6 +41,8 @@ export const SYNTAX_HINTS: { token: string; desc: string }[] = [
 ];
 
 const FILTER_RE = /(-?)(tag|notebook|intitle|created|updated|has|is):("[^"]*"|\S+)/gi;
+/** 形如 key:value 但 key 不在已知集合里的 token（键名至少 2 字符，避免误判 C:\ 盘符）。 */
+const UNKNOWN_RE = /(^|\s)(-?)([A-Za-z_][\w-]{1,}):("[^"]*"|\S+)/g;
 
 export function parseQuery(raw: string): ParsedQuery {
   const filters: QueryFilter[] = [];
@@ -52,6 +54,13 @@ export function parseQuery(raw: string): ParsedQuery {
     const v = value.replace(/^"|"$/g, '').toLowerCase();
     if (!v) return '';
     filters.push({ key: k, value: v, negate: neg === '-' });
+    return ' ';
+  });
+  // 未知运算符以前会原样留在自由文本里，静默搜空——用户以为是「没结果」而不是「语法写错」。
+  // 现在收进 unknown，并从全文检索里剔除，交给 UI 给出明确提示。
+  text = text.replace(UNKNOWN_RE, (m, lead: string, neg: string, key: string, value: string) => {
+    if (value.startsWith('//')) return m; // https://example.com 不是运算符
+    unknown.push(`${neg}${key}:${value}`);
     return ' ';
   });
   return { text: text.replace(/\s+/g, ' ').trim(), filters, unknown };

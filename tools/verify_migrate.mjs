@@ -30,7 +30,7 @@ assert.equal(typeof migrate, 'function', 'migrate 应被导出');
 
 // 1. 空档补齐默认值
 const a = migrate({ notes: [] });
-assert.equal(a.version, 5, 'version 应升级到当前版本');
+assert.equal(a.version, 6, 'version 应升级到当前版本');
 assert.ok(Array.isArray(a.templates) && a.templates.length > 0, 'templates 应补内置模板');
 assert.equal(a.templates.length, 6, '内置模板应补齐 6 套');
 assert.ok(a.templates.every((t) => t.desc && t.desc.length > 4), '内置模板都应有一句说明');
@@ -128,7 +128,7 @@ const g = migrate({
     { id: 'n2', title: '已经隐藏的', content: 'x', mode: 'rich', hidden: true },
   ],
 });
-assert.equal(g.version, 5, 'v3 档要升到 v5');
+assert.equal(g.version, 6, 'v3 档要升到 v6');
 assert.equal(g.notes[0].hidden, false, '老笔记补 hidden=false');
 assert.equal(g.notes[1].hidden, true, '已经隐藏的笔记不能被迁移改回显示');
 assert.equal(g.notes[0].content, '正文', '迁移不能动正文');
@@ -156,4 +156,23 @@ assert.ok(!s2.content.includes('墨记') && s2.content.includes('源码视图'),
 assert.ok(!u1.content.includes('纸间笔记') && u1.content.includes('墨记'), '用户自己写的笔记即使提到墨记也不动');
 assert.equal(s3.content.includes('书目'), true, '不含墨记的种子原样保留');
 
-console.log('migrate: 10 组断言全部通过（含 v1→v2 字段补齐、v2→v3 内置模板刷新、v3→v4 隐藏字段、v4→v5 种子刷新）');
+// 9. v5 -> v6：隐私锁四个字段补齐，且坏凭据不会流进校验逻辑
+assert.equal(a.settings.privacyLockEnabled, false, '隐私锁默认关闭');
+assert.equal(a.settings.privacyCredential, null, '隐私凭据默认为空');
+assert.equal(a.settings.privacyAutoLock, true, '离开视图默认上锁');
+assert.equal(a.settings.privacyIdleMinutes, 5, '默认 5 分钟空闲上锁');
+const withLock = migrate({ notes: [], settings: {
+  privacyLockEnabled: true,
+  privacyCredential: { scheme: 'pbkdf2-sha256', salt: 'AAAA', hash: 'BBBB', iterations: 120000, v: 1 },
+  privacyIdleMinutes: 9999,
+} });
+assert.equal(withLock.settings.privacyLockEnabled, true, '已有凭据时保留启用状态');
+assert.equal(withLock.settings.privacyIdleMinutes, 240, '空闲分钟数夹到上限');
+const broken = migrate({ notes: [], settings: {
+  privacyLockEnabled: true, privacyCredential: { salt: 42 }, privacyAutoLock: false,
+} });
+assert.equal(broken.settings.privacyCredential, null, '坏凭据被规整为空');
+assert.equal(broken.settings.privacyLockEnabled, false, '无有效凭据时锁自动关闭');
+assert.equal(broken.settings.privacyAutoLock, false, '用户显式关闭的自动上锁被保留');
+
+console.log('migrate: 11 组断言全部通过（含 v1→v2 补齐、v2→v3 模板刷新、v3→v4 隐藏字段、v4→v5 种子刷新、v5→v6 隐私锁字段）');

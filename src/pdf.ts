@@ -10,7 +10,6 @@
  *
  *  链路：离屏渲染白底版式 → html2canvas 截图 → 按 A4 版心切片 → 写 PDF 字节。
  */
-import html2canvas from 'html2canvas';
 import type { Note } from './types';
 import { mdToHtml, resolveAttachmentRefs } from './convert';
 import { escapeHtml, formatDateTime, slugify } from './utils';
@@ -112,6 +111,8 @@ async function blobToBase64(blob: Blob): Promise<string> {
 
 /** 生成 PDF 二进制。失败会抛错，由调用方提示。 */
 export async function noteToPdfBlob(note: Note): Promise<Blob> {
+  // 只在真正导出 PDF 时才加载 html2canvas（桌面版 ESM 分包按需下载）。
+  const { default: html2canvas } = await import('html2canvas');
   const body = note.mode === 'rich' ? note.content : mdToHtml(note.content, note.attachments);
   const html = resolveAttachmentRefs(body, note.attachments || []);
 

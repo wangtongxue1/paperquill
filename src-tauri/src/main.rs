@@ -7,7 +7,7 @@ mod commands;
 use std::path::{Path, PathBuf};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{Manager, WindowEvent};
+use tauri::{Emitter, Manager, WindowEvent};
 
 /// v1.0 曾用 com.inknote.desktop 作为 identifier，改名「纸间笔记」后 app_data_dir()
 /// 会指向新目录。若直接启动，老用户会看到空笔记，以为数据丢了。
@@ -99,6 +99,7 @@ fn main() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::set_close_behavior,
+            commands::save_ack,
             commands::data_dir,
             commands::default_data_dir,
             commands::pick_data_dir,
@@ -127,6 +128,23 @@ fn show_main(app: &tauri::AppHandle) {
     }
 }
 
+/// 退出前与前端握手：发事件请求保存，前端写盘后调用 save_ack；
+/// 两秒兜底保证前端卡死 / 页面崩溃时仍能退出，不会让托盘菜单失效。
+fn quit_with_save(app: &tauri::AppHandle) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    // 已经有握手在等待时忽略重复点击，避免第二个 channel 收不到确认。
+    let _ = commands::SAVE_ACK.set(tx);
+    if app.emit("zhijian-request-save", ()).is_err() {
+        app.exit(0);
+        return;
+    }
+    let exit_handle = app.clone();
+    std::thread::spawn(move || {
+        let _ = rx.recv_timeout(std::time::Duration::from_secs(2));
+        exit_handle.exit(0);
+    });
+}
+
 /// 系统托盘：左键单击唤起主窗口，右键菜单「显示主窗口 / 退出」。
 fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
     let show = MenuItem::with_id(app, "show", "显示主窗口", true, None::<&str>)?;
@@ -139,8 +157,9 @@ fn setup_tray(app: &tauri::AppHandle) -> tauri::Result<()> {
         .tooltip("纸间笔记")
         .on_menu_event(|app, ev| match ev.id.as_ref() {
             "show" => show_main(app),
-            // 直接退出时绕过 CloseRequested 的「最小化到托盘」拦截。
-            "quit" => app.exit(0),
+            // 直接退出时绕过 CloseRequested 的「最小化到托盘」拦截，
+            // 但必须先让前端把 debounce 里未落盘的编辑写完，否则最后几秒的修改会丢。
+            "quit" => quit_with_save(app),
             _ => {}
         })
         .on_tray_icon_event(|tray, ev| {

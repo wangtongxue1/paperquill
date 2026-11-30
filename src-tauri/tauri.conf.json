@@ -2,13 +2,13 @@
   "$schema": "https://schema.tauri.app/config/2",
   "productName": "Paperquill",
   "mainBinaryName": "纸间笔记",
-  "version": "2.5.14",
+  "version": "2.6.0",
   "identifier": "com.zhijian.desktop",
   "build": {
     "beforeDevCommand": "pnpm dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "pnpm build",
-    "frontendDist": "../dist"
+    "beforeBuildCommand": "pnpm build:desktop",
+    "frontendDist": "../dist-desktop"
   },
   "app": {
     "windows": [

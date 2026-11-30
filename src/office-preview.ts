@@ -9,10 +9,8 @@
  *  全部在本地完成，不联网、不上传文件；输出的是一整个 HTML 文档字符串，
  *  由预览弹窗塞进 sandbox iframe，样式不会污染应用本身。
  */
-import JSZip from 'jszip';
 import { marked } from 'marked';
 import DOMPurify from 'dompurify';
-import { renderAsync } from 'docx-preview';
 import { extOf, guessMime } from './media';
 
 /* ==================== HTML 外壳与通用工具 ==================== */
@@ -116,6 +114,7 @@ body { background: #f3f4f2; }
 `;
 
 export async function renderDocx(bytes: Uint8Array): Promise<string> {
+  const { renderAsync } = await import('docx-preview');
   const bodyHost = document.createElement('div');
   const styleHost = document.createElement('div');
   await renderAsync(new Blob([bytes as BlobPart]), bodyHost, styleHost, {
@@ -185,7 +184,7 @@ function serialDate(n: number, fmt: string): string {
     const mon = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'][d.getUTCMonth()];
     return `${da}-${mon}-${String(y).slice(2)}${time}`;
   }
-  if (/^d[-\/]/.test(fmt)) return `${da}/${mo}/${y}${time}`;
+  if (/^d[-/]/.test(fmt)) return `${da}/${mo}/${y}${time}`;
   return `${y}-${mo}-${da}${time}`;
 }
 
@@ -287,6 +286,7 @@ function parseCellXfs(doc: Document): CellStyle[] {
 }
 
 async function renderWorkbook(bytes: Uint8Array): Promise<string> {
+  const { default: JSZip } = await import('jszip');
   const zip = await JSZip.loadAsync(bytes);
   const read = async (p: string) => (await zip.file(p)?.async('string')) || '';
   const sharedXml = xdoc(await read('xl/sharedStrings.xml'));
@@ -439,6 +439,7 @@ function textStyle(rPr: Element | undefined, fallbackSize: string): string {
 }
 
 async function renderSlides(bytes: Uint8Array): Promise<string> {
+  const { default: JSZip } = await import('jszip');
   const zip = await JSZip.loadAsync(bytes);
   const read = async (p: string) => (await zip.file(p)?.async('string')) || '';
   const pres = xdoc(await read('ppt/presentation.xml'));

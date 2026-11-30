@@ -1,7 +1,7 @@
 import { useMemo, useRef, useState } from 'react';
 import {
   Archive, Bell, Braces, CalendarDays, Check, Clipboard, Clock, Copy, Database, Download,
-  FileDown, FileText, FolderInput, Globe, Info, Keyboard, Moon, Monitor, Palette,
+  FileDown, FileText, FolderInput, Globe,   Info, Keyboard, Lock, Moon, Monitor, Palette,
   Plus, Printer, RefreshCw, Scissors, Settings2, Sun, Tag, Trash2, Upload, Wand2, X,
 } from 'lucide-react';
 import { useApp } from '../context';
@@ -11,6 +11,7 @@ import { clipToNote, exportBackup, exportEnex, exportMarkdownZip, parseImport, p
 import { isDesktop, storage } from '../storage';
 import { formatDateTime, templatePreview } from '../utils';
 import { Btn, Field, IconBtn, Modal, Segmented } from './Common';
+import { checkCredential, makeCredential } from '../privacy';
 import DateTimePop, { dateTimeToTimestamp, timestampToDateTime } from './DateTimePop';
 import TemplateIcon from './TemplateIcon';
 import BoardDialog from './BoardDialog';
@@ -216,7 +217,7 @@ function TemplatesDialog() {
   const [newName, setNewName] = useState('');
   const [creating, setCreating] = useState(false);
 
-  const useTemplate = (tpl: { name: string; content: string; icon: string }) => {
+  const applyTemplate = (tpl: { name: string; content: string; icon: string }) => {
     const target = insertInto ? ws.notes.find((n) => n.id === insertInto) : null;
     // 插到已有笔记里就跟着那篇的模式走，别把 Markdown 语法灌进富文本。
     const mode = target ? target.mode : ws.settings.defaultMode;
@@ -263,7 +264,7 @@ function TemplatesDialog() {
       </div>}
       <div className="template-grid">
         {ws.templates.map((t) => (
-          <div key={t.id} className="template-card" onClick={() => useTemplate(t)}>
+          <div key={t.id} className="template-card" onClick={() => applyTemplate(t)}>
             <TemplateIcon icon={t.icon} />
             <strong>{t.name}</strong>
             <p>{t.desc || templatePreview(t.content, 42) || '空白笔记，从零开始写'}</p>
@@ -505,6 +506,118 @@ function IoDialog() {
   );
 }
 
+/* --------------------------- 隐私口令 --------------------------- */
+
+/**
+ * 隐私笔记口令框，三种模式共用：
+ *  unlock  验证已有口令，成功后回调放行进入隐藏视图
+ *  setup   首次设置口令（两次输入一致）
+ *  change  修改口令（先验旧口令）
+ *  disable 关闭口令锁（先验旧口令）
+ */
+function PrivacyDialog() {
+  const { dialog, closeDialog, ws, actions, toast } = useApp();
+  const p = dialog.payload || {};
+  const mode: 'unlock' | 'setup' | 'change' | 'disable' = p.mode || 'unlock';
+  const cred = ws.settings.privacyCredential;
+  const [oldPw, setOldPw] = useState('');
+  const [pw1, setPw1] = useState('');
+  const [pw2, setPw2] = useState('');
+  const [showPw, setShowPw] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [err, setErr] = useState('');
+
+  const needOld = mode !== 'setup';
+  const needNew = mode === 'setup' || mode === 'change';
+
+  const submit = async () => {
+    setErr('');
+    if (needOld && !oldPw) { setErr('请输入当前口令'); return; }
+    if (needNew) {
+      if (pw1.length < 4) { setErr('新口令至少 4 位'); return; }
+      if (pw1 !== pw2) { setErr('两次输入的新口令不一致'); return; }
+    }
+    setBusy(true);
+    try {
+      if (needOld) {
+        const ok = await checkCredential(oldPw, cred);
+        if (!ok) { setErr('当前口令不正确'); return; }
+      }
+      if (mode === 'unlock') {
+        p.onSuccess?.();
+        toast('口令验证通过，本次会话已解锁');
+        closeDialog();
+        return;
+      }
+      if (mode === 'disable') {
+        actions.setSettings({ privacyLockEnabled: false, privacyCredential: null });
+        toast('隐私笔记口令锁已关闭');
+        closeDialog();
+        return;
+      }
+      const next = await makeCredential(pw1);
+      actions.setSettings({ privacyCredential: next, privacyLockEnabled: true });
+      toast(mode === 'setup' ? '隐私笔记口令已设置' : '隐私笔记口令已修改');
+      setOldPw(''); setPw1(''); setPw2('');
+      closeDialog();
+    } catch (e) {
+      setErr(String(e));
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const title = mode === 'unlock' ? '隐私笔记 · 口令验证'
+    : mode === 'setup' ? '设置隐私笔记口令'
+      : mode === 'change' ? '修改隐私笔记口令' : '关闭隐私笔记口令锁';
+  const subtitle = mode === 'unlock'
+    ? '验证通过后可在本次会话内查看隐私笔记，重启程序或离开该视图后重新上锁'
+    : '口令只以派生哈希存在本机，不保存明文；忘记口令无法找回，只能清除数据重建';
+
+  return (
+    <Modal title={title} subtitle={subtitle} width={430} icon={<Lock size={19} />}
+      onClose={closeDialog}
+      footer={<>
+        <Btn onClick={closeDialog}>取消</Btn>
+        <Btn variant="primary" disabled={busy} onClick={() => void submit()}>
+          {busy ? '处理中…' : mode === 'unlock' ? '验证并进入'
+            : mode === 'disable' ? '确认关闭' : mode === 'change' ? '确认修改' : '设置口令'}
+        </Btn>
+      </>}>
+      {needOld && <Field label="当前口令">
+        <input className="input" type={showPw ? 'text' : 'password'} autoFocus value={oldPw}
+          placeholder="请输入当前口令" onChange={(e) => setOldPw(e.target.value)}
+          onKeyDown={(e) => { if (e.key === 'Enter') void submit(); }} />
+      </Field>}
+      {needNew && <>
+        <Field label="新口令" hint="至少 4 位，可以是数字、字母或短语">
+          <input className="input" type={showPw ? 'text' : 'password'} autoFocus={!needOld} value={pw1}
+            placeholder="请输入新口令" onChange={(e) => setPw1(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') void submit(); }} />
+        </Field>
+        <Field label="再输一次新口令">
+          <input className="input" type={showPw ? 'text' : 'password'} value={pw2}
+            placeholder="确认新口令" onChange={(e) => setPw2(e.target.value)}
+            onKeyDown={(e) => { if (e.key === 'Enter') void submit(); }} />
+        </Field>
+      </>}
+      <label className="checkline"><input type="checkbox" checked={showPw}
+        onChange={(e) => setShowPw(e.target.checked)} /> 显示口令</label>
+      {mode !== 'unlock' && (
+        <div className="privacy-warn">
+          {mode === 'disable' ? (
+            <>关闭后任何人打开此程序都能直接看到隐藏笔记；正文仍以明文存放在数据目录里。</>
+          ) : (
+            <><strong>忘记口令无法找回。</strong>口令只以派生哈希存在本机，忘记后只能清除数据重建；关闭口令锁也必须先验证当前口令。</>
+          )}
+        </div>
+      )}
+      {err && <p className="privacy-error">{err}</p>}
+      {mode === 'unlock' && <p className="settings-note">这是本机遮挡，不是文件加密：隐私笔记正文仍以明文存放在本机数据目录里。</p>}
+    </Modal>
+  );
+}
+
 /* --------------------------- 设置 / 关于 --------------------------- */
 
 function SettingsDialog() {
@@ -560,7 +673,7 @@ function SettingsDialog() {
             {ws.notebooks.map((nb) => <option key={nb.id} value={nb.id}>{nb.name}</option>)}
           </select>
         </Field>
-        <Field label="自动保存延迟" hint="编辑器停止输入后多久写一次盘">
+        <Field label="自动保存延迟" hint="编辑器停止输入后，多久把草稿同步进笔记；另有约 0.35 秒的落盘缓冲。Ctrl+S 立即写盘。">
           <select className="input" value={s.autoSaveMs} onChange={(e) => patch({ autoSaveMs: Number(e.target.value) })}>
             <option value={300}>0.3 秒</option><option value={600}>0.6 秒（默认）</option>
             <option value={1200}>1.2 秒</option><option value={2500}>2.5 秒</option>
@@ -591,6 +704,36 @@ function SettingsDialog() {
         <Btn onClick={() => openDialog('sidebar')}><Settings2 size={14} /> 自定义侧栏区块</Btn>
         <Btn onClick={() => openDialog('search')}><Globe size={14} /> 高级搜索语法</Btn>
         <span className="muted">侧栏支持首页 / 任务 / 文件 / 日历 / 模板；搜索支持 tag: has: created: 等语法。</span>
+      </div>
+
+      <h4 className="section-title"><Lock size={14} /> 隐私管理</h4>
+      <p className="settings-note">给侧栏「隐藏笔记」加一道口令。未解锁时只能看到一个数量，标题和正文都不显示。口令只保存派生的哈希，不存明文。</p>
+      <div className="privacy-settings">
+        <label className="checkline"><input type="checkbox"
+          checked={s.privacyLockEnabled && !!s.privacyCredential}
+          onChange={(e) => {
+            if (e.target.checked && !s.privacyCredential) openDialog('privacy', { mode: 'setup' });
+            else if (!e.target.checked && s.privacyCredential) openDialog('privacy', { mode: 'disable' });
+          }} /> 进入隐藏笔记需要口令</label>
+        <div className="privacy-status">
+          <span className={s.privacyCredential ? 'is-on' : ''}>
+            {s.privacyCredential ? '已设置口令' : '未设置口令'}
+          </span>
+          {s.privacyCredential && <>
+            <Btn onClick={() => openDialog('privacy', { mode: 'change' })}>修改口令</Btn>
+            <Btn variant="danger" onClick={() => openDialog('privacy', { mode: 'disable' })}>关闭口令锁</Btn>
+          </>}
+        </div>
+        <label className="checkline"><input type="checkbox" checked={s.privacyAutoLock}
+          disabled={!s.privacyCredential}
+          onChange={(e) => patch({ privacyAutoLock: e.target.checked })} /> 离开隐藏笔记视图时立即上锁</label>
+        <Field label="空闲自动上锁（分钟，0 表示不按时间锁）" hint="需要解锁状态下停止操作达到设定时长才会上锁">
+          <select className="input" value={s.privacyIdleMinutes} disabled={!s.privacyCredential}
+            onChange={(e) => patch({ privacyIdleMinutes: Number(e.target.value) })}>
+            {[0, 1, 3, 5, 10, 30].map((m) => <option key={m} value={m}>{m === 0 ? '不自动上锁' : `${m} 分钟`}</option>)}
+          </select>
+        </Field>
+        <p className="settings-note">如实说明：这是本机「随手遮挡」级别的锁，不是文件加密。隐私笔记的正文仍以明文躺在数据目录的 workspace.json 和 .md 镜像里；完整备份 JSON 也会带上它们。口令忘记无法找回。</p>
       </div>
 
       <h4 className="section-title">数据目录</h4>
@@ -629,17 +772,28 @@ function SettingsDialog() {
   );
 }
 
+// 与 App.tsx 的 onKey、Editor.tsx 的编辑器快捷键保持同步——改实现必须同步改这里。
 const SHORTCUTS: [string, string][] = [
   ['Ctrl / ⌘ + N', '新建笔记'],
   ['Ctrl / ⌘ + S', '立即保存'],
-  ['Ctrl / ⌘ + F', '聚焦全局搜索'],
+  ['Ctrl / ⌘ + Shift + S', '保存当前搜索'],
+  ['Ctrl / ⌘ + F', '查找（编辑器内优先，否则全局）'],
+  ['Ctrl / ⌘ + Shift + F', '高级搜索（搜所有笔记）'],
+  ['Ctrl / ⌘ + H', '查找替换'],
+  ['Ctrl / ⌘ + G', '回到首页'],
   ['Ctrl / ⌘ + K', '插入笔记内链'],
+  ['Ctrl / ⌘ + 1 … 5', '首页 / 任务 / 文件 / 日历 / 模板'],
   ['Ctrl / ⌘ + Shift + T', '从模板新建'],
   ['Ctrl / ⌘ + Shift + C', '网页剪藏'],
   ['Ctrl / ⌘ + Shift + E', '导入导出'],
+  ['Ctrl / ⌘ + Shift + M', '富文本 ⇄ 源码视图'],
+  ['Ctrl / ⌘ + Shift + L', '立即锁定隐私笔记'],
+  ['Ctrl / ⌘ + Shift + X', '当前行转为待办（源码视图）'],
+  ['Ctrl / ⌘ + 1 … 6', '源码视图：当前行升级为标题'],
   ['Ctrl / ⌘ + B / I / U', '加粗 / 斜体 / 下划线'],
   ['Ctrl + 点击 / Shift + 点击', '多选 / 连选笔记'],
   ['Ctrl / ⌘ + A', '全选当前列表'],
+  ['F3 / Shift + F3', '查找：下一处 / 上一处'],
   ['Esc', '关闭弹窗 / 取消多选'],
 ];
 
@@ -697,6 +851,7 @@ export default function DialogHost() {
     case 'preview': return <AttachmentPreviewDialog />;
     case 'board': return <BoardDialog key={dialog.payload?.boardId || 'new-board'} />;
     case 'import': return <ImportModeDialog />;
+    case 'privacy': return <PrivacyDialog />;
     case 'about':
     case 'shortcuts': return <AboutDialog />;
     default: return null;

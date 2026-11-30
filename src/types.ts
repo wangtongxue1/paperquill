@@ -7,6 +7,17 @@ export type ThemeMode = 'light' | 'dark' | 'system';
 export type ViewMode = 'list' | 'card';
 export type SortKey = 'updated' | 'created' | 'title' | 'reminder';
 
+/** 隐私笔记口令的派生凭据：存档里只有盐和哈希，不存明文。 */
+export interface PrivacyCredential {
+  scheme: string;
+  /** base64 */
+  salt: string;
+  /** base64 */
+  hash: string;
+  iterations: number;
+  v: number;
+}
+
 export type AttachmentKind = 'image' | 'file' | 'audio' | 'video' | 'board';
 
 export interface Attachment {
@@ -231,6 +242,14 @@ export interface Settings {
   fontColor: string;
   /** 桌面版：点关闭按钮时最小化到托盘（true，默认）还是直接退出（false）。 */
   closeToTray: boolean;
+  /** 隐私笔记口令锁：是否启用。默认关，老档补齐后行为不变。 */
+  privacyLockEnabled: boolean;
+  /** 派生凭据（只有盐 + 哈希，无明文）。启用锁但没有凭据时仍视为未上锁。 */
+  privacyCredential: PrivacyCredential | null;
+  /** 离开「隐藏笔记」视图是否立即重新上锁。默认开。 */
+  privacyAutoLock: boolean;
+  /** 无操作多少分钟自动上锁；0 表示不按时间锁。 */
+  privacyIdleMinutes: number;
 }
 
 export interface Workspace {
@@ -274,5 +293,6 @@ export const FULL_VIEW_KINDS = ['home', 'tasks', 'files', 'calendar', 'templates
 export const MAX_VERSIONS = 15;
 /** v3：内置模板换文案/图标（迁移时按 id 刷新，自定义模板原样保留）。
  *  v4：笔记增加 hidden（隐藏）字段，老档补 false，笔记内容不动。
- *  v5：内置示例笔记从旧品牌文案（墨记）刷新成新文案，只动仍带旧文案的种子笔记。 */
-export const WORKSPACE_VERSION = 5;
+ *  v5：内置示例笔记从旧品牌文案（墨记）刷新成新文案，只动仍带旧文案的种子笔记。
+ *  v6：settings 增加隐私锁四个字段，老档补「关闭 / 无凭据」，不改变任何现有行为。 */
+export const WORKSPACE_VERSION = 6;

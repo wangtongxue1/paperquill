@@ -65,12 +65,22 @@ export interface Actions {
 
 interface Deps {
   mutate: Mutate;
-  toast: (msg: string, kind?: 'ok' | 'err') => void;
+  /** action 用于「撤销」类通知：点按钮执行回滚并自动收起。 */
+  toast: (msg: string, kind?: 'ok' | 'err', action?: { label: string; run: () => void }) => void;
   setActiveId: (id: string | null) => void;
   setNav: (n: NavSelection) => void;
   setSelectedIds: (ids: string[]) => void;
   saveNow: () => Promise<void>;
+  /** 读当前导航（必须走 ref，闭包里的 nav 会是旧值）。 */
+  getNav?: () => NavSelection;
+  /** 侧栏隐藏入口的当前文案：加锁时叫「隐私笔记」，否则「隐藏笔记」。 */
+  getPrivacyLabel?: () => string;
 }
+
+/** 这些视图本来就显示笔记列表，新建后可以留在原上下文（笔记本/标签等）。 */
+const CREATE_KEEP_NAV: ReadonlySet<NavSelection['kind']> = new Set([
+  'all', 'notebook', 'tag', 'favorites', 'pinned', 'untagged', 'reminders',
+]);
 
 const PALETTE = ['#2F8F68', '#3B7DD8', '#C97A2B', '#8A63C9', '#C0506B', '#3E9CA8', '#8B8F45'];
 
@@ -89,10 +99,16 @@ export function createActions(deps: Deps): Actions {
     createNote(opts = {}) {
       const id = uid('note');
       const t = now();
+      const curNav = deps.getNav?.();
+      // 在某个笔记本视图里新建：默认就落进当前笔记本，
+      // 否则笔记进了「默认笔记本」，保持导航反而看不见它。
+      const effectiveNotebookId = opts.notebookId !== undefined
+        ? opts.notebookId
+        : curNav?.kind === 'notebook' ? curNav.id : undefined;
       mutate((d) => {
         const mode = opts.mode ?? d.settings.defaultMode;
         const notebookId =
-          opts.notebookId !== undefined ? opts.notebookId : d.settings.defaultNotebookId;
+          effectiveNotebookId !== undefined ? effectiveNotebookId : d.settings.defaultNotebookId;
         d.notes.unshift({
           id,
           title: opts.title ?? '',
@@ -114,7 +130,9 @@ export function createActions(deps: Deps): Actions {
       });
       if (!opts.silent) {
         setActiveId(id);
-        setNav({ kind: 'all' });
+        // 列表类视图保持上下文（在「读书」里新建就留在「读书」）；
+        // 首页/回收站/隐藏等看不到新笔记的视图才落到全部笔记。
+        if (!curNav || !CREATE_KEEP_NAV.has(curNav.kind)) setNav({ kind: 'all' });
         setSelectedIds([]);
       }
       return id;
@@ -158,8 +176,10 @@ export function createActions(deps: Deps): Actions {
         d.notes = d.notes.map((n) => (set.has(n.id) ? { ...n, hidden } : n));
       });
       setSelectedIds([]);
+      // 加锁后侧栏入口叫「隐私笔记」，文案必须跟着变，否则用户按提示找不到入口。
+      const label = deps.getPrivacyLabel?.() || '隐藏笔记';
       toast(hidden
-        ? `已隐藏 ${ids.length} 篇笔记，可在侧栏「隐藏笔记」里找回`
+        ? `已隐藏 ${ids.length} 篇笔记，可在侧栏「${label}」里找回`
         : `已取消隐藏 ${ids.length} 篇笔记`);
     },
 
@@ -217,7 +237,14 @@ export function createActions(deps: Deps): Actions {
       if (!ids.length) return;
       mutate((d) => touch(d, ids, { trashed: true, trashedAt: now(), pinned: false }));
       setSelectedIds([]);
-      toast(`已把 ${ids.length} 篇笔记移进回收站`);
+      // 带撤销：一步可逆的操作给一步后悔药，不用自己去回收站翻。
+      toast(`已把 ${ids.length} 篇笔记移进回收站`, 'ok', {
+        label: '撤销',
+        run: () => {
+          mutate((d) => touch(d, ids, { trashed: false, trashedAt: null }));
+          toast(`已恢复 ${ids.length} 篇笔记`);
+        },
+      });
     },
 
     restore(ids) {
@@ -284,6 +311,10 @@ export function createActions(deps: Deps): Actions {
         );
         if (d.settings.defaultNotebookId === id) d.settings.defaultNotebookId = null;
       });
+      // 正停在被删的笔记本视图里时退回全部笔记，否则列表停在不存在的容器上，
+      // 空态还写「这里还没有笔记」，用户会以为笔记丢了。
+      const cur = deps.getNav?.();
+      if (cur?.kind === 'notebook' && cur.id === id) setNav({ kind: 'all' });
       toast(moveNotesToTrash ? '笔记本已删除，里面的笔记进了回收站' : '笔记本已删除，笔记保留为「未分类」');
     },
 
@@ -358,6 +389,8 @@ export function createActions(deps: Deps): Actions {
         d.savedSearches = d.savedSearches.filter((s) => s.id !== id);
         d.shortcuts = d.shortcuts.filter((s) => !(s.kind === 'search' && s.refId === id));
       });
+      const cur = deps.getNav?.();
+      if (cur?.kind === 'savedSearch' && cur.id === id) setNav({ kind: 'all' });
     },
 
     rememberSearch(q) {

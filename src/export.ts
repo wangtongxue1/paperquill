@@ -4,7 +4,6 @@
  *  同一篇笔记在不同入口能导出的格式还不一样。现在都收口到这里：
  *  一份格式清单 + 一个执行函数，谁要导出都调 `openDialog('export', { ids })`。
  */
-import JSZip from 'jszip';
 import type { Note } from './types';
 import { exportSingle } from './io';
 import { noteToPdfBlob } from './pdf';
@@ -79,6 +78,7 @@ export interface ExportResult {
 
 /** 执行导出。单篇出单个文件，多篇按格式打包成 zip（ENEX 天然支持多篇，出单个文件）。 */
 export async function exportNotes(notes: Note[], format: ExportFormat, all: Note[]): Promise<ExportResult> {
+  const { default: JSZip } = await import('jszip');
   if (!notes.length) throw new Error('没有可导出的笔记');
   const stamp = formatDateTime(Date.now()).slice(0, 10);
 

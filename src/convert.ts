@@ -370,8 +370,10 @@ const PURIFY_OPTIONS = {
     'style', 'data-id', 'contenteditable', 'download', 'checked', 'type',
     'controls', 'poster', 'preload', 'playsinline', 'loop', 'muted',
   ],
-  ADD_TAGS: ['iframe', 'video', 'audio', 'source', 'time', 'colgroup', 'col'],
-  FORBID_TAGS: ['script', 'object', 'embed', 'form', 'meta', 'link'],
+  // iframe 不放行：剪藏 / 粘贴进来的外站框架会在应用内静默发请求，
+  // 与「无账号、无遥测」的定位冲突，也给了点击劫持一个入口。
+  ADD_TAGS: ['video', 'audio', 'source', 'time', 'colgroup', 'col'],
+  FORBID_TAGS: ['script', 'iframe', 'object', 'embed', 'form', 'meta', 'link'],
   FORBID_ATTR: ['onerror', 'onload', 'onclick', 'srcdoc'],
 };
 

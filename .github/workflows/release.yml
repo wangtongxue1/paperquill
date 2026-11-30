@@ -1,0 +1,86 @@
+name: Release Paperquill
+
+# 推送 v* 标签触发正式构建；手动触发用于补发。
+# 产物：Windows NSIS 安装包（.exe）+ 便携版 zip + 离线单文件 HTML。
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - run: pnpm install --frozen-lockfile
+
+      - name: 验证（构建 / 单测 / 回归 / lint）
+        run: |
+          pnpm build
+          pnpm build:desktop
+          pnpm test
+          pnpm lint
+          pnpm verify:all
+          cargo test --manifest-path src-tauri/Cargo.toml
+
+      - name: 构建 NSIS 安装包并创建 Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectName: 纸间笔记
+          tagName: v__VERSION__
+          releaseName: '纸间笔记 v__VERSION__'
+          releaseBody: |
+            纸间笔记 v__VERSION__：本地优先的个人笔记。
+
+            Windows 用 .exe 安装包；免安装版见下方 portable zip；离线单文件见 offline HTML。
+
+            本版本新增隐私笔记口令锁（本机遮挡，非文件加密），并完成审查修复与性能优化。
+          releaseDraft: true
+          prerelease: false
+
+      - name: 打包便携版与离线单文件
+        shell: pwsh
+        run: |
+          $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
+          python tools/package.py "$env:RUNNER_TEMP/release"
+          python tools/make_singlefile.py "Paperquill-$version-offline.html"
+          Compress-Archive -Path src-tauri/target/release/zhijian-desktop.exe -DestinationPath "Paperquill-$version-windows-x64-portable.zip" -Force
+          Get-ChildItem "$env:RUNNER_TEMP/release", "Paperquill-$version-offline.html", "Paperquill-$version-windows-x64-portable.zip" | Select-Object Name, Length
+
+      - name: 上传便携版与离线单文件到 Release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: true
+          files: |
+            Paperquill-*-offline.html
+            Paperquill-*-windows-x64-portable.zip
+            ${{ runner.temp }}/release/*.zip
+            ${{ runner.temp }}/release/*.txt

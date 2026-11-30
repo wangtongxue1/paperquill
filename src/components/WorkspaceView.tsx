@@ -477,7 +477,7 @@ function CalendarView() {
 function TemplatesView() {
   const { ws, actions, activeId, toast, openDialog, closeDialog } = useApp();
   const note = ws.notes.find((n) => n.id === activeId);
-  const useTemplate = (tpl: { name: string; content: string; icon: string }) => {
+  const applyTemplate = (tpl: { name: string; content: string; icon: string }) => {
     const mode = ws.settings.defaultMode;
     const content = mode === 'rich' ? mdToHtml(tpl.content) : tpl.content;
     actions.createNote({ title: `${tpl.name} · ${formatDateTime(Date.now()).slice(0, 10)}`, content, mode });
@@ -514,7 +514,7 @@ function TemplatesView() {
       </header>
       <div className="template-view-grid">
         {ws.templates.map((t) => (
-          <article key={t.id} className="template-view-card" onClick={() => useTemplate(t)}>
+          <article key={t.id} className="template-view-card" onClick={() => applyTemplate(t)}>
             <header>
               <TemplateIcon icon={t.icon} size={17} />
               <strong>{t.name}</strong>

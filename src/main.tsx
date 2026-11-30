@@ -1,5 +1,6 @@
 import { createRoot } from 'react-dom/client';
 import App from './App';
+import ErrorBoundary from './ErrorBoundary';
 import './styles.css';
 import './views.css';
 import { GLYPH_BOX, GLYPH_CENTER, GLYPH_D, GLYPH_OCCUPY } from './brandGlyph';
@@ -24,4 +25,9 @@ import { GLYPH_BOX, GLYPH_CENTER, GLYPH_D, GLYPH_OCCUPY } from './brandGlyph';
 
 // 刻意不套 StrictMode：双缓冲渲染会让自动保存的 effect 跑两遍，
 // 对「即写即存」的编辑器反而制造重复写入。
-createRoot(document.getElementById('root')!).render(<App />);
+// 最外层再兜一个错误边界：任何组件 render 抛错都降级为可恢复的提示，而不是白屏死窗。
+createRoot(document.getElementById('root')!).render(
+  <ErrorBoundary label="应用">
+    <App />
+  </ErrorBoundary>
+);

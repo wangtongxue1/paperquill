@@ -21,6 +21,10 @@ export const defaultSettings: Settings = {
   fontSize: '3',
   fontColor: '#2b302c',
   closeToTray: true,
+  privacyLockEnabled: false,
+  privacyCredential: null,
+  privacyAutoLock: true,
+  privacyIdleMinutes: 5,
 };
 
 /** 内置模板：图标走线性 icon 键（不再是 emoji），卡片上另给一句人话说明。

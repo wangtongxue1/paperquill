@@ -6,7 +6,8 @@ use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::fs;
-use std::io::Write;
+use std::io::{self, ErrorKind, Write};
+use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 use std::path::{Path, PathBuf};
 use std::sync::{OnceLock, RwLock};
 
@@ -17,6 +18,17 @@ pub static CONFIG_PATH: OnceLock<PathBuf> = OnceLock::new();
 /// 关闭主窗口的行为："hide"（最小化到托盘，默认）或 "exit"（直接退出）。
 /// 持久化在 behavior.conf（与 zhijian.conf 同目录），前端改设置时同步过来。
 pub static CLOSE_MODE: RwLock<String> = RwLock::new(String::new());
+/// 托盘退出握手：main 在退出前发事件让前端落盘，前端保存完调用本命令确认。
+/// 只保存第一个发送端，重复点击「退出」不会覆盖正在等待的那一次握手。
+pub static SAVE_ACK: OnceLock<std::sync::mpsc::Sender<()>> = OnceLock::new();
+
+/// 前端已把 wsRef.current 写盘完成，可以放心退出。
+#[tauri::command]
+pub fn save_ack() {
+    if let Some(tx) = SAVE_ACK.get() {
+        let _ = tx.send(());
+    }
+}
 
 /// behavior.conf 与 zhijian.conf 放在同一目录（默认数据目录），不跟数据目录走。
 pub fn behavior_path() -> Option<PathBuf> {
@@ -179,16 +191,29 @@ fn safe_name(s: &str) -> String {
     let cleaned: String = s
         .chars()
         .map(|c| match c {
-            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' | '\r' | '\n' | '\t' => '-',
+            '\\' | '/' | ':' | '*' | '?' | '"' | '<' | '>' | '|' => '-',
+            c if c.is_control() => '-',
             _ => c,
         })
         .collect();
-    let trimmed = cleaned.trim_matches(|c| c == '-' || c == ' ');
+    // Windows 会自动去掉文件名末尾的点与空格，两个不同标题可能因此指向同一个文件。
+    let trimmed = cleaned.trim_matches(|c| c == '-' || c == ' ' || c == '.');
     let short: String = trimmed.chars().take(48).collect();
+    let short = short.trim_end_matches(|c| c == ' ' || c == '.');
     if short.is_empty() {
-        "未命名笔记".to_string()
+        return "未命名笔记".to_string();
+    }
+    // CON / NUL / COM1 / LPT9 等设备名即使带扩展名也不能作为 Windows 文件名。
+    let stem = short.split('.').next().unwrap_or(&short).to_ascii_uppercase();
+    let reserved = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit()
+            && stem.as_bytes()[3] != b'0');
+    if reserved {
+        format!("_{short}")
     } else {
-        short
+        short.to_string()
     }
 }
 
@@ -209,6 +234,16 @@ fn mirror_notes(root: &Path, json: &str, mirrors: Option<&Value>) -> Result<(), 
         .unwrap_or_default();
     let notes_dir = root.join("notes");
     fs::create_dir_all(&notes_dir).map_err(|e| e.to_string())?;
+
+    // 只清理「上次确实由应用生成、这次不再需要」的文件。
+    // 早期版本会把 notes/ 下所有 .md/.html 一律删掉，用户自己放进这个目录
+    // 的文件会被静默抹掉。清单不存在时按空处理：宁可留下孤儿文件也不误删。
+    let index_path = notes_dir.join(".mirror-index.json");
+    let previous: HashSet<String> = fs::read_to_string(&index_path)
+        .ok()
+        .and_then(|s| serde_json::from_str::<Vec<String>>(&s).ok())
+        .map(|names| names.into_iter().collect())
+        .unwrap_or_default();
 
     let mut keep: HashSet<String> = HashSet::new();
     for note in &notes {
@@ -282,16 +317,23 @@ fn mirror_notes(root: &Path, json: &str, mirrors: Option<&Value>) -> Result<(), 
         }
     }
 
-    for entry in fs::read_dir(&notes_dir).map_err(|e| e.to_string())? {
-        let path = entry.map_err(|e| e.to_string())?.path();
-        if !path.is_file() {
-            continue;
-        }
-        let name = path.file_name().unwrap_or_default().to_string_lossy().to_string();
-        if (name.ends_with(".md") || name.ends_with(".html")) && !keep.contains(&name) {
+    for name in previous.difference(&keep) {
+        let path = notes_dir.join(name);
+        if path.is_file() {
             let _ = fs::remove_file(&path);
         }
     }
+
+    // 更新清单：同样走 tmp + rename，避免中途崩溃留下半截 JSON 导致下次全量误判。
+    let mut names: Vec<String> = keep.into_iter().collect();
+    names.sort();
+    let tmp = notes_dir.join(".mirror-index.json.tmp");
+    fs::write(
+        &tmp,
+        serde_json::to_string(&names).map_err(|e| format!("序列化镜像清单失败：{e}"))?,
+    )
+    .map_err(|e| format!("写镜像清单失败：{e}"))?;
+    fs::rename(&tmp, &index_path).map_err(|e| format!("提交镜像清单失败：{e}"))?;
     Ok(())
 }
 
@@ -326,56 +368,149 @@ pub async fn save_export_binary(name: String, base64: String) -> Result<String, 
     .map_err(|e| format!("导出任务失败：{e}"))?
 }
 
-/// 只用于「剪藏公开网页」。默认挡掉本机 / 内网 / 云元数据地址，
+/// 判断一个 IP 是否属于可安全访问的公网地址。
+/// 用标准库的语义判断代替手写字符串匹配，顺带挡住 100.64/10（CGNAT）、
+/// 192.0.0.0/24、198.18/15、IPv6 ULA / 链路本地等容易漏掉的内网段。
+fn is_public_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(v4) => {
+            if v4.is_unspecified()
+                || v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_multicast()
+                || v4.is_broadcast()
+                || v4.is_documentation()
+            {
+                return false;
+            }
+            let o = v4.octets();
+            !(o[0] == 0
+                || (o[0] == 100 && (64..=127).contains(&o[1]))
+                || (o[0] == 192 && o[1] == 0 && o[2] == 0)
+                || (o[0] == 198 && (o[1] == 18 || o[1] == 19))
+                || o[0] >= 224)
+        }
+        IpAddr::V6(v6) => {
+            if v6.is_unspecified() || v6.is_loopback() || v6.is_multicast() {
+                return false;
+            }
+            // IPv4-mapped 地址按 v4 规则再判一次。
+            if let Some(v4) = v6.to_ipv4() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            // fc00::/7 唯一本地地址、fe80::/10 链路本地地址。
+            (s[0] & 0xfe00) != 0xfc00 && (s[0] & 0xffc0) != 0xfe80
+        }
+    }
+}
+
+/// 只用于「剪藏公开网页」。挡掉本机 / 内网 / 云元数据地址，
 /// 避免这个入口被当成本机端口扫描器用。
-fn guard_url(url: &str) -> Result<(), String> {
+///
+/// 注意：ureq 2 默认跟随重定向（默认 5 跳），只检查首跳 URL 会被
+/// 302 到 169.254.169.254 绕过。这里返回校验过的主机名，调用方
+/// 必须关闭重定向，并用固定该主机名的 resolver 再校验一次解析结果，
+/// 同时防住 DNS rebinding 与十进制 / 八进制 IP 写法。
+fn guard_url(url: &str) -> Result<String, String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("只支持 http:// 或 https:// 开头的公开网址".into());
     }
     let rest = url.splitn(2, "://").nth(1).unwrap_or("");
     let authority = rest.split('/').next().unwrap_or("");
-    let host = authority
-        .rsplit('@')
-        .next()
-        .unwrap_or("")
-        .split(':')
-        .next()
-        .unwrap_or("")
-        .trim_matches(|c| c == '[' || c == ']')
-        .to_lowercase();
+    let authority = authority.rsplit('@').next().unwrap_or("");
+    // IPv6 字面量形如 [2606:4700::1111]:443，不能按第一个冒号切断。
+    let host = if authority.starts_with('[') {
+        authority
+            .split_once(']')
+            .map(|(h, _)| h.trim_start_matches('['))
+            .unwrap_or("")
+    } else {
+        authority.split(':').next().unwrap_or("")
+    }
+    .trim_end_matches('.') // 带尾点的 localhost. 会被系统当成 localhost
+    .to_lowercase();
     if host.is_empty() {
         return Err("网址缺少主机名".into());
     }
-    const BLOCKED: [&str; 6] = [
+    const BLOCKED: [&str; 8] = [
         "localhost", "127.0.0.1", "0.0.0.0", "::1",
         "169.254.169.254", "metadata.google.internal",
+        "metadata.goog", "instance-data",
     ];
-    if BLOCKED.contains(&host.as_str()) || host.ends_with(".localhost") || host.ends_with(".local") {
+    if BLOCKED.contains(&host.as_str())
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".internal")
+        || host.ends_with(".home.arpa")
+    {
         return Err("出于安全考虑，不允许剪藏本机或局域网地址".into());
     }
-    let parts: Vec<u8> = host
-        .split('.')
-        .filter_map(|p| p.parse::<u8>().ok())
+    // 域名解析后逐个 IP 校验：十进制 / 八进制 IP、DNS 指向内网的公网域名
+    // 都在这里被拦下，而不是靠 split('.') 猜是不是私网地址。
+    let lookup = if host.contains(':') {
+        format!("[{host}]:80")
+    } else {
+        format!("{host}:80")
+    };
+    let addrs: Vec<SocketAddr> = lookup
+        .to_socket_addrs()
+        .map_err(|e| format!("网址解析失败：{e}"))?
         .collect();
-    if parts.len() == 4 {
-        let private = parts[0] == 10
-            || parts[0] == 127
-            || (parts[0] == 192 && parts[1] == 168)
-            || (parts[0] == 172 && (16..=31).contains(&parts[1]))
-            || (parts[0] == 169 && parts[1] == 254)
-            || (parts[0] == 100 && (64..=127).contains(&parts[1]));
-        if private {
-            return Err("出于安全考虑，不允许剪藏本机或局域网地址".into());
-        }
+    if addrs.is_empty() || !addrs.iter().all(|a| is_public_ip(a.ip())) {
+        return Err("出于安全考虑，不允许剪藏本机或局域网地址".into());
     }
-    Ok(())
+    Ok(host)
 }
 
 #[tauri::command]
 pub async fn fetch_clip(url: String) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || -> Result<String, String> {
-        guard_url(&url)?;
-        let body = ureq::get(&url)
+        let pinned_host = guard_url(&url)?;
+        // 关闭自动重定向：每一跳都重新做 guard_url 的成本高且容易漏，
+        // 直接不跟随最稳；需要跟随的站点由用户手动打开新链接。
+        let agent = ureq::builder()
+            .redirects(0)
+            .resolver(move |netloc: &str| -> io::Result<Vec<SocketAddr>> {
+                // netloc 形如 "example.com:80" 或 "[::1]:443"。
+                let host_port = netloc.rsplit_once('@').map(|(_, r)| r).unwrap_or(netloc);
+                let host = host_port
+                    .strip_prefix('[')
+                    .and_then(|s| s.split_once(']').map(|(h, _)| h))
+                    .unwrap_or_else(|| host_port.split(':').next().unwrap_or(""));
+                let normalized = host.trim_end_matches('.').to_lowercase();
+                if normalized != pinned_host {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "解析目标与校验时的主机不一致",
+                    ));
+                }
+                let lookup = if host_port.starts_with('[') {
+                    if host_port.rsplit(']').next().unwrap_or("").starts_with(':') {
+                        host_port.to_string()
+                    } else {
+                        format!("{host_port}:80")
+                    }
+                } else if host_port.rsplit_once(':').is_some() {
+                    host_port.to_string()
+                } else {
+                    format!("{host_port}:80")
+                };
+                let addrs: Vec<SocketAddr> = lookup
+                    .to_socket_addrs()?
+                    .filter(|a| is_public_ip(a.ip()))
+                    .collect();
+                if addrs.is_empty() {
+                    return Err(io::Error::new(
+                        ErrorKind::PermissionDenied,
+                        "目标地址不在公网范围内",
+                    ));
+                }
+                Ok(addrs)
+            })
+            .build();
+        let body = agent.get(&url)
             .set("User-Agent", "Mozilla/5.0 (compatible; InknoteClipper/1.0)")
             .set("Accept", "text/html,application/xhtml+xml")
             .timeout(std::time::Duration::from_secs(12))
@@ -420,11 +555,10 @@ pub fn open_url(url: String) -> Result<(), String> {
     if !url.starts_with("http://") && !url.starts_with("https://") {
         return Err("只允许打开 http/https 链接".into());
     }
+    // Windows 上直接交给 explorer（内部走 ShellExecute），不经过 cmd.exe。
+    // cmd 会做 %VAR% 展开，URL 里的百分号可能被改写；少一层 shell 也少一类注入面。
     #[cfg(target_os = "windows")]
-    std::process::Command::new("cmd")
-        .arg("/C")
-        .arg("start")
-        .arg("")
+    std::process::Command::new("explorer")
         .arg(&url)
         .spawn()
         .map_err(|e| format!("打开链接失败：{e}"))?;
@@ -484,11 +618,9 @@ pub fn open_attachment_temp(name: String, base64_data: String) -> Result<(), Str
     let path = dir.join(&safe);
     fs::write(&path, bytes).map_err(|e| format!("写入临时文件失败：{e}"))?;
 
+    // 同上：用 explorer 直接打开临时文件，不经 cmd.exe 解析文件名。
     #[cfg(target_os = "windows")]
-    std::process::Command::new("cmd")
-        .arg("/C")
-        .arg("start")
-        .arg("")
+    std::process::Command::new("explorer")
         .arg(&path)
         .spawn()
         .map_err(|e| format!("打开失败：{e}"))?;
@@ -508,6 +640,53 @@ pub fn open_attachment_temp(name: String, base64_data: String) -> Result<(), Str
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// 剪藏地址校验：本机 / 内网 / 云元数据 / 十进制 IP 写法都必须被挡住。
+    /// 用 IP 字面量测试，避免测试依赖外网 DNS。
+    #[test]
+    fn guard_url_blocks_private_and_metadata_targets() {
+        for url in [
+            "http://127.0.0.1/latest/meta-data/",
+            "http://localhost:8080/",
+            "http://LOCALHOST./",
+            "http://169.254.169.254/latest/meta-data/",
+            "http://metadata.google.internal/",
+            "http://10.1.2.3/",
+            "http://192.168.1.1/",
+            "http://172.16.0.1/",
+            "http://100.64.0.1/",
+            "http://2130706433/", // 十进制写法等价于 127.0.0.1
+            "file:///C:/Windows/win.ini",
+        ] {
+            assert!(guard_url(url).is_err(), "不应允许剪藏：{url}");
+        }
+        assert!(guard_url("https://8.8.8.8/").is_ok(), "公网 IP 应放行");
+        assert!(
+            guard_url("https://[2606:4700:4700::1111]/").is_ok(),
+            "公网 IPv6 字面量应放行",
+        );
+    }
+
+    #[test]
+    fn safe_name_avoids_windows_reserved_names() {
+        assert_eq!(safe_name("CON"), "_CON");
+        assert_eq!(safe_name("com1.txt"), "_com1.txt");
+        assert_eq!(safe_name("报告."), "报告");
+        assert_eq!(safe_name("a/b\\c:d"), "a-b-c-d");
+        assert_eq!(safe_name("   "), "未命名笔记");
+    }
+
+    #[test]
+    fn public_ip_check_covers_cgnat_and_ipv6() {
+        assert!(is_public_ip("8.8.8.8".parse().unwrap()));
+        assert!(!is_public_ip("0.0.0.0".parse().unwrap()));
+        assert!(!is_public_ip("100.64.1.1".parse().unwrap()));
+        assert!(!is_public_ip("198.18.0.1".parse().unwrap()));
+        assert!(!is_public_ip("::1".parse().unwrap()));
+        assert!(!is_public_ip("fe80::1".parse().unwrap()));
+        assert!(!is_public_ip("fc00::1".parse().unwrap()));
+        assert!(is_public_ip("2606:4700:4700::1111".parse().unwrap()));
+    }
 
     /// 数据目录切换必须：可写校验通过、复制存档与镜像、旧目录保留、配置落盘、可恢复默认。
     #[test]
@@ -552,7 +731,15 @@ mod tests {
         assert!(mirror_root.join("notes").join("富文本笔记-1n.html").exists());
         let md_path = mirror_root.join("notes").join("富文本笔记-1n.md");
         assert!(md_path.exists(), "富文本笔记也要有 .md 镜像");
-        assert!(fs::read_to_string(md_path).unwrap().contains("## 标题"));
+        assert!(fs::read_to_string(&md_path).unwrap().contains("## 标题"));
+
+        // 用户手动放进 notes/ 的文件不能被镜像清理误删；
+        // 应用自己生成、这次不再需要的镜像则应被清掉。
+        let user_file = mirror_root.join("notes").join("我的补充笔记.md");
+        fs::write(&user_file, "# 我自己写的\n").unwrap();
+        save_workspace(r#"{"version":1,"notes":[]}"#.to_string()).unwrap();
+        assert!(user_file.exists(), "用户自己的文件必须保留");
+        assert!(!md_path.exists(), "不再需要的镜像应被清理");
 
         let _ = fs::remove_dir_all(&base);
     }

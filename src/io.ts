@@ -1,6 +1,6 @@
-import JSZip from 'jszip';
 import type { Note, Workspace } from './types';
 import { convertContent, htmlToMd, mdToHtml, resolveAttachmentRefs, sanitizeHtml, standaloneHtml } from './convert';
+import { migrate } from './storage';
 import { formatDateTime, htmlToText, mdToText, slugify, uid, escapeHtml } from './utils';
 
 export type ExportFormat = 'md' | 'html' | 'txt' | 'enex';
@@ -77,6 +77,11 @@ function xmlEscape(s: string): string {
   return s.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;');
 }
 
+/** CDATA 里不能出现裸的 ]]>（会提前结束节点）。拆成两段写法，拼回来还是原文。 */
+function cdata(s: string): string {
+  return `<![CDATA[${s.replace(/]]>/g, ']]]]><![CDATA[>')}]]>`;
+}
+
 /** ENEX 是 Evernote 的公开导出格式，用它可以在印象笔记和其它笔记软件之间搬家。 */
 export function exportEnex(notes: Note[]): string {
   const items = notes
@@ -86,7 +91,8 @@ export function exportEnex(notes: Note[]): string {
         .replace(/<hr\s*>/gi, '<hr/>')
         .replace(/<(img|input)([^>]*?)\s*\/?>/gi, '<$1$2/>');
       const tags = n.tags.map((t) => `<tag>${xmlEscape(t)}</tag>`).join('');
-      return `<note><title>${xmlEscape(n.title || '未命名笔记')}</title><content><![CDATA[<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE en-note SYSTEM "http://xml.evernote.com/pub/enml2.dtd"><en-note>${html}</en-note>]]></content><created>${enexTime(n.createdAt)}</created><updated>${enexTime(n.updatedAt)}</updated>${tags}</note>`;
+      const enNote = `<?xml version="1.0" encoding="UTF-8"?><!DOCTYPE en-note SYSTEM "http://xml.evernote.com/pub/enml2.dtd"><en-note>${html}</en-note>`;
+      return `<note><title>${xmlEscape(n.title || '未命名笔记')}</title><content>${cdata(enNote)}</content><created>${enexTime(n.createdAt)}</created><updated>${enexTime(n.updatedAt)}</updated>${tags}</note>`;
     })
     .join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>\n<!DOCTYPE en-export SYSTEM "http://xml.evernote.com/pub/evernote-export3.dtd">\n<en-export export-date="${enexTime(Date.now())}" application="ZhiJian" version="1.0">\n${items}\n</en-export>`;
@@ -107,6 +113,7 @@ export function exportBackup(ws: Workspace): string {
 
 /** 整库 Markdown 打包：每个笔记本一个目录，附一份备份 JSON。 */
 export async function exportMarkdownZip(ws: Workspace): Promise<string> {
+  const { default: JSZip } = await import('jszip');
   const zip = new JSZip();
   const byId = new Map(ws.notebooks.map((nb) => [nb.id, nb.name]));
   const root = zip.folder('纸间笔记导出')!;
@@ -191,7 +198,16 @@ export async function parseImport(file: File): Promise<ImportResult> {
   if (lower.endsWith('.json')) {
     const parsed = JSON.parse(text);
     if (Array.isArray(parsed.notes) && parsed.settings) {
-      return { workspace: parsed as Workspace, label: '完整备份' };
+      // 备份可能来自旧版本、别的设备或被手工改过。必须和启动时读档走同一套
+      // migrate()，否则 hidden / settings 缺省字段 / 内置模板补齐逻辑全被绕过，
+      // 恢复后轻则字段 undefined 触发渲染异常，重则旧示例数据没刷新。
+      const workspace = migrate(parsed);
+      // migrate 只补结构不碰正文；富文本来自外部文件，恢复前统一清洗一次，
+      // 免得恶意 HTML 经「恢复备份」落进磁盘镜像再被单独打开时执行。
+      workspace.notes = workspace.notes.map((n) =>
+        n.mode === 'rich' ? { ...n, content: sanitizeHtml(n.content || '') } : n,
+      );
+      return { workspace, label: '完整备份' };
     }
     throw new Error('这个 JSON 不是纸间笔记备份文件');
   }

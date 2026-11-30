@@ -24,6 +24,10 @@ jobs:
       - run: pnpm install --frozen-lockfile
       - run: pnpm build
       - run: node tools/verify_migrate.mjs
+      - run: node tools/verify_privacy.mjs
+      - run: node tools/verify_hidden.mjs
+      - run: pnpm test
+      - run: pnpm lint
       - run: python tools/make_singlefile.py "${{ runner.temp }}/offline.html"
       - uses: actions/upload-artifact@v4
         with:
@@ -47,8 +51,12 @@ jobs:
         with:
           python-version: '3.12'
       - run: pnpm install --frozen-lockfile
-      - run: pnpm build
+      - run: pnpm build:desktop
       - run: node tools/verify_migrate.mjs
+      - run: node tools/verify_privacy.mjs
+      - run: node tools/verify_hidden.mjs
+      - run: pnpm test
+      - run: pnpm lint
       - run: cargo test --manifest-path src-tauri/Cargo.toml
       - run: cargo build --release --manifest-path src-tauri/Cargo.toml
       - run: python tools/package.py "${{ runner.temp }}/release"

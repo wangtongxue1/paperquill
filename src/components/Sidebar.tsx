@@ -1,7 +1,7 @@
 import { useMemo, useState } from 'react';
 import {
   Archive, Bell, BookOpen, CalendarDays, ChevronDown, ChevronRight, Database, EyeOff, FileText,
-  Folder, FolderPlus, FolderTree, Hash, Home, LayoutTemplate, ListTodo, MoreHorizontal,
+  Folder, FolderPlus, FolderTree, Hash, Home, LayoutTemplate, ListTodo, Lock, MoreHorizontal,
   Paperclip, PanelLeftClose, Pin, Plus, Search, Settings2, Star, Tag, Trash2, Wand2, X,
 } from 'lucide-react';
 import { useApp } from '../context';
@@ -25,7 +25,8 @@ const SECTION_LABELS: { key: keyof SidebarSections; label: string }[] = [
 ];
 
 export default function Sidebar() {
-  const { ws, nav, setNav, actions, openDialog, toast, dataDir, setActiveId } = useApp();
+  const { ws, nav, setNav, actions, openDialog, toast, dataDir, setActiveId,
+    privacyUnlocked, requestHiddenView } = useApp();
   const [menu, setMenu] = useState<{ x: number; y: number; items: MenuItem[] } | null>(null);
   const [collapsedTags, setCollapsedTags] = useState<Set<string>>(new Set());
   const [createMenu, setCreateMenu] = useState(false);
@@ -150,13 +151,23 @@ export default function Sidebar() {
   );
 
   const ungrouped = ws.notebooks.filter((nb) => !nb.groupId || !ws.groups.some((g) => g.id === nb.groupId));
-  const mainRow = (kind: NavSelection['kind'], icon: React.ReactNode, label: string, n?: number) => (
+  const mainRow = (kind: NavSelection['kind'], icon: React.ReactNode, label: string, n?: number, onClick?: () => void) => (
     <button className={`nav-row ${isActive({ kind } as NavSelection) ? 'is-active' : ''}`}
-      onClick={() => go({ kind } as NavSelection)}>
+      onClick={onClick || (() => go({ kind } as NavSelection))}>
       {icon}<span className="nav-row__label">{label}</span>
       {n !== undefined && <span className="nav-row__count">{n}</span>}
     </button>
   );
+
+  // 隐私笔记入口：加口令锁后先验证，验证成功由 App 切视图（见 requestHiddenView）。
+  // 未解锁时侧栏只给个数，不透露任何标题 / 正文。
+  const lockOn = ws.settings.privacyLockEnabled && !!ws.settings.privacyCredential;
+  const locked = lockOn && !privacyUnlocked;
+  const hiddenRow = () => mainRow('hidden',
+    locked ? <Lock size={16} /> : <EyeOff size={16} />,
+    locked ? '隐私笔记' : lockOn ? '隐私笔记 · 已解锁' : '隐藏笔记',
+    hiddenCount,
+    requestHiddenView);
 
   return (
     <aside className="sidebar" style={{ width: ws.settings.sidebarWidth }}>
@@ -189,7 +200,7 @@ export default function Sidebar() {
             {mainRow('favorites', <Star size={16} />, '收藏', count.favorites)}
             {mainRow('pinned', <Pin size={16} />, '置顶', count.pinned)}
             {mainRow('reminders', <Bell size={16} />, '提醒', count.reminders)}
-            {hiddenCount > 0 && mainRow('hidden', <EyeOff size={16} />, '隐藏笔记', hiddenCount)}
+            {(hiddenCount > 0 || nav.kind === 'hidden') && hiddenRow()}
           </section>
         )}
 
@@ -205,6 +216,8 @@ export default function Sidebar() {
             {ws.shortcuts.filter((sc) => sc.kind !== 'note'
               || !ws.notes.find((n) => n.id === sc.refId)?.hidden).map((s) => (
               <div key={s.id} className="nav-row nav-row--shortcut"
+                role="button" tabIndex={0}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.currentTarget.click(); } }}
                 onClick={() => {
                   if (s.kind === 'note') { setActiveId(s.refId); setNav({ kind: 'all' }); }
                   else if (s.kind === 'notebook') go({ kind: 'notebook', id: s.refId });
@@ -224,6 +237,8 @@ export default function Sidebar() {
             ))}
             {ws.savedSearches.map((s) => (
               <div key={`ss-${s.id}`} className={`nav-row nav-row--shortcut ${isActive({ kind: 'savedSearch', id: s.id }) ? 'is-active' : ''}`}
+                role="button" tabIndex={0}
+                onKeyDown={(e) => { if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); e.currentTarget.click(); } }}
                 onClick={() => go({ kind: 'savedSearch', id: s.id })}
                 onContextMenu={(e) => openMenu(e, [
                   { label: '删除保存的搜索', icon: <Trash2 size={14} />, danger: true, onClick: () => actions.removeSavedSearch(s.id) },
