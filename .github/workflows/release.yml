@@ -68,11 +68,20 @@ jobs:
 
       - name: 打包便携版与离线单文件
         shell: pwsh
+        env:
+          # Windows runner 默认 cp1252：两个 Python 工具脚本会 print 中文路径，必须强制 UTF-8。
+          PYTHONIOENCODING: utf-8
         run: |
           $version = (Get-Content src-tauri/tauri.conf.json | ConvertFrom-Json).version
           python tools/package.py "$env:RUNNER_TEMP/release"
           python tools/make_singlefile.py "Paperquill-$version-offline.html"
-          Compress-Archive -Path src-tauri/target/release/zhijian-desktop.exe -DestinationPath "Paperquill-$version-windows-x64-portable.zip" -Force
+          # tauri-action 可能按 mainBinaryName 重命名主程序，别写死 exe 名。
+          $exe = Get-ChildItem src-tauri/target/release -Filter *.exe |
+            Where-Object { $_.Name -notmatch 'uninstall|installer' } |
+            Select-Object -First 1
+          if (-not $exe) { throw '未找到构建出的主程序 exe' }
+          Write-Host "便携版源文件: $($exe.FullName)"
+          Compress-Archive -Path $exe.FullName -DestinationPath "Paperquill-$version-windows-x64-portable.zip" -Force
           Get-ChildItem "$env:RUNNER_TEMP/release", "Paperquill-$version-offline.html", "Paperquill-$version-windows-x64-portable.zip" | Select-Object Name, Length
 
       - name: 上传便携版与离线单文件到 Release
