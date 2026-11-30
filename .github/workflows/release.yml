@@ -1,7 +1,8 @@
 name: Release Paperquill
 
 # 推送 v* 标签触发正式构建；手动触发用于补发。
-# 产物：Windows NSIS 安装包（.exe）+ 便携版 zip + 离线单文件 HTML。
+# 产物：Windows NSIS 安装包（.exe）+ 便携版 zip + 离线单文件 HTML；
+#       macOS Apple Silicon（aarch64.dmg）+ Intel（x64.dmg）。
 on:
   push:
     tags:
@@ -12,6 +13,54 @@ permissions:
   contents: write
 
 jobs:
+  # ============ macOS：Apple Silicon + Intel 双架构 ============
+  # 等 Windows job 先建好带完整说明的 Release，本 job 只往里追加 dmg 资产。
+  build-macos:
+    needs: build-windows
+    runs-on: macos-latest
+    permissions:
+      contents: write
+    strategy:
+      fail-fast: false
+      matrix:
+        target:
+          - aarch64-apple-darwin
+          - x86_64-apple-darwin
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 12
+
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '22'
+          cache: pnpm
+
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - run: pnpm install --frozen-lockfile
+
+      # 关键：显式指定 --target，让 dmg 带架构后缀，避免两个架构互相覆盖产物。
+      - name: 构建 ${{ matrix.target }} dmg 并上传到 Release
+        uses: tauri-apps/tauri-action@v0
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          projectName: 纸间笔记
+          tagName: v__VERSION__
+          releaseName: '纸间笔记 v__VERSION__'
+          releaseDraft: true
+          prerelease: false
+          args: --target ${{ matrix.target }}
+
   build-windows:
     runs-on: windows-latest
     permissions:
@@ -60,7 +109,8 @@ jobs:
           releaseBody: |
             纸间笔记 v__VERSION__：本地优先的个人笔记。
 
-            Windows 用 .exe 安装包；免安装版见下方 portable zip；离线单文件见 offline HTML。
+            Windows 用 .exe 安装包；免安装版见 portable zip；离线单文件见 offline HTML。
+            macOS Apple Silicon（M1/M2/M3/M4）用 aarch64.dmg，Intel 用 x64.dmg。
 
             本版本新增隐私笔记口令锁（本机遮挡，非文件加密），并完成审查修复与性能优化。
           releaseDraft: true
