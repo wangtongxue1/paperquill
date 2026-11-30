@@ -60,6 +60,8 @@ jobs:
       - run: cargo test --manifest-path src-tauri/Cargo.toml
       - run: cargo build --release --manifest-path src-tauri/Cargo.toml
       - run: python tools/package.py "${{ runner.temp }}/release"
+        env:
+          PYTHONIOENCODING: utf-8
       - uses: actions/upload-artifact@v4
         with:
           name: windows-portable
